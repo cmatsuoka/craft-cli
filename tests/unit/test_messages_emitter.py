@@ -1533,3 +1533,60 @@ def test_prompt_does_not_allow_empty_input(
 
     with raises_craft_error(match="input cannot be empty"):
         initiated_emitter.prompt("prompt")
+
+
+def test_progress_with_slot_passes_slot_to_printer(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF)
+    emitter.progress("slot text", slot=2)
+
+    assert emitter.printer_calls == [
+        call().show(
+            sys.stderr,
+            "slot text",
+            use_timestamp=False,
+            ephemeral=True,
+            slot=2,
+        ),
+    ]
+
+
+def test_progress_with_slot_in_quiet_mode_logs_only(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.QUIET)
+    emitter.progress("slot text", slot=2)
+
+    assert emitter.printer_calls == [
+        call().show(
+            None,
+            "slot text",
+            use_timestamp=False,
+            ephemeral=True,
+            slot=2,
+        ),
+    ]
+    assert not emitter._slots_used
+
+
+def test_error_finalizes_slot_block_before_reporting(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF)
+    emitter.progress("slot text", slot=0)
+    emitter.printer_calls.clear()
+
+    emitter.error(CraftError("boom"))
+
+    full_log_message = f"Full execution log: {repr(emitter._log_filepath)}"
+    assert emitter.printer_calls == [
+        call().finalize_block(),
+        call().show(sys.stderr, "boom", use_timestamp=False, end_line=True),
+        call().show(sys.stderr, full_log_message, use_timestamp=False, end_line=True),
+        call().stop(),
+    ]
+
+
+def test_ended_ok_finalizes_slot_block_through_printer_stop(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF)
+    emitter.progress("slot text", slot=0)
+    emitter.printer_calls.clear()
+
+    emitter.ended_ok()
+
+    assert emitter.printer_calls == [call().stop()]

@@ -494,6 +494,7 @@ class Emitter:
         self._log_handler: _Handler = None  # ty: ignore[invalid-assignment]
         self._streaming_brief = False
         self._docs_base_url: str | None = None
+        self._slots_used = False
 
     def init(
         self,
@@ -520,6 +521,7 @@ class Emitter:
 
         self._greeting = greeting
         self._streaming_brief = streaming_brief
+        self._slots_used = False
 
         self._docs_base_url = docs_base_url
         if docs_base_url and docs_base_url.endswith("/"):
@@ -684,13 +686,22 @@ class Emitter:
         return stream, use_timestamp, ephemeral
 
     @_active_guard()
-    def progress(self, text: str, permanent: bool = False) -> None:  # noqa: FBT001, FBT002
+    def progress(
+        self,
+        text: str,
+        permanent: bool = False,  # noqa: FBT001, FBT002
+        *,
+        slot: int | None = None,
+    ) -> None:
         """Progress information for a multi-step command.
 
         This is normally used to present several separated text messages.
 
         If a progress message is important enough that it should not be overwritten by the
         next ones, use 'permanent=True'.
+
+        If a slot number is provided, the message updates that slot's line in the parallel
+        progress block instead of using the global progress line.
 
         These messages will be truncated to the terminal's width, and overwritten by the next
         line (unless verbose/trace mode).
@@ -701,9 +712,20 @@ class Emitter:
             # Clear the "new thing" prefix, as this is a new progress message.
             self._printer.set_terminal_prefix("")
 
-        self._printer.show(
-            stream, text, ephemeral=ephemeral, use_timestamp=use_timestamp
-        )
+        if slot is not None:
+            if stream is not None:
+                self._slots_used = True
+            self._printer.show(
+                stream,
+                text,
+                ephemeral=ephemeral,
+                use_timestamp=use_timestamp,
+                slot=slot,
+            )
+        else:
+            self._printer.show(
+                stream, text, ephemeral=ephemeral, use_timestamp=use_timestamp
+            )
 
         if self._mode == EmitterMode.BRIEF and ephemeral and self._streaming_brief:
             # Set the "progress prefix" for upcoming non-permanent messages.
@@ -775,6 +797,7 @@ class Emitter:
             yield
         finally:
             self._stopped = False
+            self._slots_used = False
             self._printer = self._log_handler.printer = Printer(self._log_filepath)
             self.debug("Emitter: Resuming control of the terminal")
 
@@ -788,9 +811,16 @@ class Emitter:
         """Finish the messaging system gracefully."""
         self._stop()
 
+    def _finalize_slot_block_if_needed(self) -> None:
+        """Finish the slot block, if any, before printing a standalone message."""
+        if self._slots_used:
+            self._printer.finalize_block()
+            self._slots_used = False
+
     @_active_guard(ignore_when_stopped=True)
     def report_error(self, error: errors.CraftError) -> None:
         """Report the different message lines from a CraftError."""
+        self._finalize_slot_block_if_needed()
         use_timestamp = True
         exception_stream = sys.stderr
         if self._mode in (EmitterMode.QUIET, EmitterMode.BRIEF, EmitterMode.VERBOSE):

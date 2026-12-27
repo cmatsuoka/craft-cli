@@ -2009,3 +2009,177 @@ def test_show_writes_and_updates_previous_message_atomically(monkeypatch, log_fi
 
     assert observed == [(True, None)]
     assert printer.prv_msg is not None
+
+
+def test_slot_progress_renders_sorted_block(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "working 1", ephemeral=True, slot=0, avoid_logging=True)
+    assert stream.getvalue() == "\r  working 1\x1b[K"
+
+    stream.clear()
+    printer.show(stream, "working 2", ephemeral=True, slot=1, avoid_logging=True)
+    assert stream.getvalue() == ("\r\r  working 1\x1b[K\n\r  working 2\x1b[K")
+
+    stream.clear()
+    printer.show(stream, "working 0 again", ephemeral=True, slot=0, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[1A\r  working 0 again\x1b[K\n\r  working 2\x1b[K"
+    )
+
+
+def test_slot_progress_sorts_out_of_order_slots(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "two", ephemeral=True, slot=2, avoid_logging=True)
+    stream.clear()
+    printer.show(stream, "zero", ephemeral=True, slot=0, avoid_logging=True)
+
+    assert stream.getvalue() == ("\r\r  zero\x1b[K\n\r  two\x1b[K")
+
+
+def test_slot_progress_global_ephemeral_above_block(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "working 1", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(stream, "working 2", ephemeral=True, slot=1, avoid_logging=True)
+    stream.clear()
+
+    printer.show(stream, "global one", ephemeral=True, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[1A\rglobal one\x1b[K\n\r  working 1\x1b[K\n\r  working 2\x1b[K"
+    )
+
+    stream.clear()
+    printer.show(stream, "global two", ephemeral=True, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[2A\rglobal two\x1b[K\n\r  working 1\x1b[K\n\r  working 2\x1b[K"
+    )
+
+
+def test_slot_progress_permanent_global_erases_and_redraws_block(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "working 1", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(stream, "working 2", ephemeral=True, slot=1, avoid_logging=True)
+    printer.show(stream, "global", ephemeral=True, avoid_logging=True)
+    stream.clear()
+
+    printer.show(stream, "permanent", avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[2A\x1b[Jpermanent\n\r  working 1\x1b[K\n\r  working 2\x1b[K"
+    )
+
+
+def test_slot_progress_explicit_single_slot_has_reserved_prefix(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "only", ephemeral=True, slot=0, avoid_logging=True)
+    assert stream.getvalue() == "\r  only\x1b[K"
+
+
+def test_slot_progress_truncates_with_reserved_prefix(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 10)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "1234567890extra", ephemeral=True, slot=0, avoid_logging=True)
+    assert stream.getvalue() == "\r  123456…\x1b[K"
+
+
+def test_slot_progress_captured_output_format(monkeypatch, log_filepath):
+    stream = _FakeTerminalStream(is_terminal=False)
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "hello", ephemeral=True, slot=3, avoid_logging=True)
+    printer.show(stream, "plain", ephemeral=True, avoid_logging=True)
+
+    assert stream.getvalue() == "<slot 3> hello\nplain\n"
+
+
+def test_slot_progress_ansi_less_fallback(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: False)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "one", ephemeral=True, slot=0, avoid_logging=True)
+    assert stream.getvalue() == "  one\n"
+
+    stream.clear()
+    printer.show(stream, "two", ephemeral=True, slot=1, avoid_logging=True)
+    assert stream.getvalue() == "  one\n  two\n"
+
+
+def test_finalize_block_moves_below_slots_and_allows_error_line(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "one", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(stream, "two", ephemeral=True, slot=1, avoid_logging=True)
+    stream.clear()
+
+    printer.finalize_block()
+    assert stream.getvalue() == "\n"
+    assert printer._block_stream is None
+    assert printer._slot_lines == {}
+
+    stream.clear()
+    printer.show(stream, "error line", end_line=True, avoid_logging=True)
+    assert stream.getvalue() == "error line\x1b[K\n"
+
+
+def test_stop_finalizes_slot_block(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "one", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(stream, "two", ephemeral=True, slot=1, avoid_logging=True)
+    printer.show(stream, "global", ephemeral=True, avoid_logging=True)
+    stream.clear()
+
+    printer.stop()
+
+    assert stream.getvalue().endswith("\r  one\x1b[K\n\r  two\x1b[K\n")
+    assert printer._slot_lines == {}
+
+
+def test_slot_progress_starts_below_unfinished_permanent_line(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "permanent line", avoid_logging=True)
+    stream.clear()
+    printer.show(stream, "slot line", ephemeral=True, slot=0, avoid_logging=True)
+
+    assert stream.getvalue() == "\n\r  slot line\x1b[K"
