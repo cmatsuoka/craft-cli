@@ -21,6 +21,14 @@ New features:
   is now used as the overview.
 - If a command doesn't define the ``help_msg`` attribute, the first paragraph
   of its class docstring is now used as the help message.
+- Keep a pinned block for progress output at the bottom of the terminal, so
+  other messages print above it instead of overwriting it.
+- Add a ``slot`` parameter to
+  :py:meth:`~craft_cli.messages.Emitter.progress` to update an ordered line
+  in a parallel progress block.
+- Add a :py:meth:`~craft_cli.messages.Emitter.slot_context` context manager
+  (also available as ``craft_cli.messages.slot_context``) to tag logging
+  records and captured subprocess output with the active slot number.
 
 .. _release-3.5.0:
 

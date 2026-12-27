@@ -21,6 +21,7 @@ import logging
 import pathlib
 import re
 import sys
+import threading
 import time
 from unittest.mock import MagicMock, call
 
@@ -474,3 +475,111 @@ def test_traceback_lines_simple():
     if sys.version_info >= (3, 11):
         assert tbacklines[3] == "    ^^^^^^^^^^^^^^^^^^^^^^^^^"
     assert tbacklines[-1] == "ValueError: pumba"
+
+
+def test_handler_emit_with_slot_context(handler):
+    """Prefix handler output when a slot context is active in verbose mode."""
+    handler.mode = EmitterMode.VERBOSE
+
+    with messages.slot_context(4):
+        logging.getLogger().error("test message %s", 23)
+
+    assert handler.printer.mock_calls == [
+        call.show(
+            sys.stderr,
+            "<slot 4> test message 23",
+            use_timestamp=False,
+            ephemeral=False,
+        ),
+    ]
+
+
+def test_handler_emit_with_slot_context_in_debug(handler):
+    """Prefix debug output; Printer places the label before the timestamp."""
+    handler.mode = EmitterMode.DEBUG
+
+    with messages.slot_context(7):
+        logging.getLogger().error("test message")
+
+    assert handler.printer.mock_calls == [
+        call.show(
+            sys.stderr,
+            "<slot 7> test message",
+            use_timestamp=True,
+            ephemeral=False,
+        ),
+    ]
+
+
+def test_handler_emit_with_slot_context_in_brief(handler):
+    """Tag log records in every mode, matching how stream output is tagged."""
+    handler.mode = EmitterMode.BRIEF
+
+    with messages.slot_context(4):
+        logging.getLogger().error("test message")
+
+    assert handler.printer.mock_calls == [
+        call.show(
+            None,
+            "<slot 4> test message",
+            use_timestamp=False,
+            ephemeral=False,
+        ),
+    ]
+
+
+def test_handler_emit_without_slot_context_is_unchanged(handler):
+    """Do not add a prefix when no slot context is active."""
+    handler.mode = EmitterMode.VERBOSE
+
+    logging.getLogger().error("before")
+    with messages.slot_context(4):
+        logging.getLogger().error("inside")
+    logging.getLogger().error("after")
+
+    assert handler.printer.mock_calls == [
+        call.show(sys.stderr, "before", use_timestamp=False, ephemeral=False),
+        call.show(sys.stderr, "<slot 4> inside", use_timestamp=False, ephemeral=False),
+        call.show(sys.stderr, "after", use_timestamp=False, ephemeral=False),
+    ]
+
+
+def test_slot_context_does_not_leak_between_threads(handler):
+    """Each thread sees only its own slot context."""
+    handler.mode = EmitterMode.VERBOSE
+    barrier = threading.Barrier(2)
+
+    def worker(slot: int) -> None:
+        with messages.slot_context(slot):
+            barrier.wait()
+            logging.getLogger().error("from %d", slot)
+
+    threads = [threading.Thread(target=worker, args=(slot,)) for slot in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert all(not thread.is_alive() for thread in threads)
+    texts = sorted(call_.args[1] for call_ in handler.printer.mock_calls)
+    assert texts == ["<slot 1> from 1", "<slot 2> from 2"]
+
+    handler.printer.mock_calls.clear()
+    logging.getLogger().error("from main")
+    assert handler.printer.mock_calls == [
+        call.show(sys.stderr, "from main", use_timestamp=False, ephemeral=False),
+    ]
+
+
+def test_slot_context_resets_after_exception(handler):
+    """An exception inside the slot context must not leave it active."""
+    handler.mode = EmitterMode.VERBOSE
+
+    with pytest.raises(ValueError, match="boom"):
+        with messages.slot_context(5):
+            raise ValueError("boom")
+
+    logging.getLogger().error("after")
+    assert handler.printer.mock_calls == [
+        call.show(sys.stderr, "after", use_timestamp=False, ephemeral=False),
+    ]

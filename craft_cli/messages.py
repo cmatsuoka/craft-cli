@@ -36,6 +36,7 @@ import threading
 import traceback
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TextIO, TypeVar, cast
 
@@ -62,6 +63,28 @@ _PIPE_READER_CHUNK_SIZE = 4096
 # set to true when running *application* tests so some behaviours change (see
 # craft_cli/pytest_plugin.py )
 TESTMODE = False
+
+# The slot currently active for synchronous in-process output. A ContextVar is
+# intentionally scoped to the current context: it does not carry a slot into
+# threads or forked parallel workers.
+_active_slot: ContextVar[int | None] = ContextVar("craft_cli_active_slot", default=None)
+
+
+@contextmanager
+def slot_context(slot: int) -> Generator[None, None, None]:
+    """Mark in-process output as belonging to a slot.
+
+    Tags logging records (``logging.*`` calls) and subprocess output captured by
+    ``Emitter.open_stream`` in the current context. Direct ``emit.*`` calls, such
+    as ``emit.verbose()`` or ``emit.message()``, are not tagged. It cannot tag
+    output from craft-parts parallel workers, whose captured output is replayed
+    later by the parent process.
+    """
+    token = _active_slot.set(slot)
+    try:
+        yield
+    finally:
+        _active_slot.reset(token)
 
 
 def _get_log_filepath(appname: str) -> pathlib.Path:
@@ -191,10 +214,15 @@ class _PipeReaderThread(threading.Thread):
     UNBLOCK_BYTE = b"\x00"
 
     def __init__(
-        self, printer: Printer, stream: TextIO | None, printer_flags: dict[str, bool]
+        self,
+        printer: Printer,
+        stream: TextIO | None,
+        printer_flags: dict[str, bool],
+        slot: int | None = None,
     ) -> None:
         super().__init__()
         self.printer_flags = printer_flags
+        self.slot = slot
 
         # declare the types to satisfy the type checker
         self.read_pipe: int
@@ -270,6 +298,8 @@ class _PipeReaderThread(threading.Thread):
             # can correctly count the characters.
             unicode_line = unicode_line.replace("\t", "  ")
             text = f":: {unicode_line}"
+            if self.slot is not None:
+                text = f"<slot {self.slot}> {text}"
             self.printer.show(self.stream, text, **self.printer_flags)
 
     def _flush(self) -> None:
@@ -344,6 +374,7 @@ class _StreamContextManager:
         stream: TextIO | None,
         use_timestamp: bool,  # noqa: FBT001 (boolean positional arg)
         ephemeral_mode: bool,  # noqa: FBT001 (boolean positional arg)
+        slot: int | None = None,
     ) -> None:
         # prepare the printer flags for the initial message and everything produced
         # by the pipe reader
@@ -356,10 +387,12 @@ class _StreamContextManager:
         if text is not None:
             # show the intended text (explicitly asking for a complete line) before
             # passing the output command to the pipe-reading thread
+            if slot is not None:
+                text = f"<slot {slot}> {text}"
             printer.show(stream, text, **printer_flags)
 
         # enable the thread to read and show what comes through the provided pipe
-        self.pipe_reader = _PipeReaderThread(printer, stream, printer_flags)
+        self.pipe_reader = _PipeReaderThread(printer, stream, printer_flags, slot=slot)
 
     def __enter__(self) -> int:
         self.pipe_reader.start()
@@ -421,6 +454,10 @@ class _Handler(logging.Handler):
             stream = sys.stderr
 
         text = record.getMessage()
+
+        slot = _active_slot.get()
+        if slot is not None:
+            text = f"<slot {slot}> {text}"
 
         ephemeral = False
         if self.mode == EmitterMode.BRIEF and self.streaming_brief:
@@ -781,7 +818,22 @@ class Emitter:
             stream=stream,
             use_timestamp=use_timestamp,
             ephemeral_mode=ephemeral,
+            slot=_active_slot.get(),
         )
+
+    @_active_guard()
+    @contextmanager
+    def slot_context(self, slot: int) -> Generator[None, None, None]:
+        """Mark in-process output as belonging to a slot.
+
+        Tags logging records (``logging.*`` calls) and subprocess output captured
+        by :meth:`open_stream` in the current context. Direct emitter calls, such
+        as :meth:`verbose` or :meth:`message`, are not tagged. Parallel worker
+        output captured and replayed later is out of scope for this API and needs
+        slot-labelled messages from craft-parts.
+        """
+        with slot_context(slot):
+            yield
 
     @_active_guard()
     @contextmanager

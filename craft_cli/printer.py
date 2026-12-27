@@ -23,6 +23,7 @@ import os
 import pathlib
 import platform
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -55,6 +56,20 @@ ANSI_RESET = "\x1b[0m"
 
 # Width reserved at the start of each slot line for the slot status glyph.
 _SLOT_PREFIX = "  "
+
+# Slot label prefix embedded in verbose/debug text by the logging handler or
+# stream pipe reader. It must be rendered before any timestamp. The trailing
+# space is optional because show() rstrips the text, which can leave a bare
+# label when the message content is empty.
+_SLOT_LABEL_RE = re.compile(r"^(<slot \d+>)(?: |$)")
+
+
+def _split_slot_label(text: str) -> tuple[str, str]:
+    """Split an embedded slot label prefix from the rest of the text."""
+    match = _SLOT_LABEL_RE.match(text)
+    if match is None:
+        return "", text
+    return match.group(1) + " ", text[match.end() :]
 
 
 def _safe_print(*args: Any, **kwargs: Any) -> None:
@@ -542,11 +557,14 @@ class Printer:
         # prepare the text with (maybe) the timestamp and remove trailing spaces
         text = self._get_prefixed_message_text(message).rstrip()
 
+        slot_label, text = _split_slot_label(text)
         if message.use_timestamp:
             timestamp_str = message.created_at.isoformat(
                 sep=" ", timespec="milliseconds"
             )
-            text = f"{timestamp_str} {text}"
+            text = f"{slot_label}{timestamp_str} {text}"
+        elif slot_label:
+            text = f"{slot_label}{text}".rstrip()
 
         if message.slot is not None:
             self._update_slot_line_locked(message.slot, message, text, spintext)
@@ -615,7 +633,8 @@ class Printer:
                 timestamp_str = message.created_at.isoformat(
                     sep=" ", timespec="milliseconds"
                 )
-                text = timestamp_str + " " + message.text
+                slot_label, message_text = _split_slot_label(message.text)
+                text = f"{slot_label}{timestamp_str} {message_text}"
             else:
                 text = message.text
 

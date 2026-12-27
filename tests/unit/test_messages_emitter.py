@@ -619,6 +619,7 @@ def test_openstream_in_quiet_mode(get_initiated_emitter):
             stream=None,
             use_timestamp=False,
             ephemeral_mode=True,
+            slot=None,
         ),
     ]
 
@@ -643,6 +644,7 @@ def test_openstream_in_brief_mode(get_initiated_emitter):
             stream=sys.stderr,
             use_timestamp=False,
             ephemeral_mode=True,
+            slot=None,
         ),
     ]
 
@@ -667,6 +669,7 @@ def test_openstream_in_verbose_mode(get_initiated_emitter):
             stream=sys.stderr,
             use_timestamp=False,
             ephemeral_mode=False,
+            slot=None,
         ),
     ]
 
@@ -698,6 +701,7 @@ def test_openstream_in_developer_modes(get_initiated_emitter, mode):
             stream=sys.stderr,
             use_timestamp=True,
             ephemeral_mode=False,
+            slot=None,
         ),
     ]
 
@@ -722,6 +726,7 @@ def test_openstream_no_text(get_initiated_emitter):
             stream=sys.stderr,
             use_timestamp=False,
             ephemeral_mode=False,
+            slot=None,
         ),
     ]
 
@@ -1590,3 +1595,38 @@ def test_ended_ok_finalizes_slot_block_through_printer_stop(get_initiated_emitte
     emitter.ended_ok()
 
     assert emitter.printer_calls == [call().stop()]
+
+
+def test_openstream_in_slot_context_passes_slot(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.VERBOSE)
+
+    with emitter.slot_context(4):
+        with patch(
+            "craft_cli.messages._StreamContextManager"
+        ) as stream_context_manager_mock:
+            instantiated_cm = object()
+            stream_context_manager_mock.return_value = instantiated_cm
+            context_manager = emitter.open_stream("some text")
+
+    assert context_manager is instantiated_cm
+    assert stream_context_manager_mock.mock_calls == [
+        call(
+            emitter._printer,
+            "some text",
+            stream=sys.stderr,
+            use_timestamp=False,
+            ephemeral_mode=False,
+            slot=4,
+        ),
+    ]
+
+
+def test_slot_context_restores_previous_context(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.VERBOSE)
+
+    with emitter.slot_context(1):
+        assert messages._active_slot.get() == 1
+        with emitter.slot_context(2):
+            assert messages._active_slot.get() == 2
+        assert messages._active_slot.get() == 1
+    assert messages._active_slot.get() is None

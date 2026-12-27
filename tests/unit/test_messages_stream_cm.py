@@ -422,3 +422,29 @@ def test_ensure_pipes_are_closed(recording_printer):
     with pytest.raises(OSError) as err:  # noqa: PT011
         os.fstat(prt.write_pipe)
     assert err.value.errno == 9
+
+
+def test_pipereader_with_slot_prefix(recording_printer):
+    flags = {"use_timestamp": False, "ephemeral": False, "end_line": True}
+    prt = _PipeReaderThread(recording_printer, sys.stderr, flags, slot=5)
+    prt.start()
+    os.write(prt.write_pipe, b"123\n")
+    prt.stop()
+
+    (msg,) = recording_printer.written_terminal_lines
+    assert msg.text == "<slot 5> :: 123"
+
+
+def test_streamcm_with_slot_prefixes_initial_text_and_reader(recording_printer):
+    scm = _StreamContextManager(
+        recording_printer,
+        "initial text",
+        stream=sys.stderr,
+        use_timestamp=False,
+        ephemeral_mode=False,
+        slot=3,
+    )
+
+    (msg,) = recording_printer.written_terminal_lines
+    assert msg.text == "<slot 3> initial text"
+    assert scm.pipe_reader.slot == 3

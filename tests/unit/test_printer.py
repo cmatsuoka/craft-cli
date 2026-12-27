@@ -2183,3 +2183,44 @@ def test_slot_progress_starts_below_unfinished_permanent_line(
     printer.show(stream, "slot line", ephemeral=True, slot=0, avoid_logging=True)
 
     assert stream.getvalue() == "\n\r  slot line\x1b[K"
+
+
+def test_slot_label_rendered_before_timestamp(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 100)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    created_at = datetime(2024, 1, 2, 3, 4, 5, 123000)
+    msg = _MessageInfo(
+        stream, "<slot 4> hello", use_timestamp=True, created_at=created_at
+    )
+
+    printer._write_line_terminal(msg)
+    assert stream.getvalue().startswith("<slot 4> 2024-01-02 03:04:05.123 hello")
+
+    captured = _FakeTerminalStream(is_terminal=False)
+    captured_msg = _MessageInfo(
+        captured, "<slot 4> hello", use_timestamp=True, created_at=created_at
+    )
+    printer._write_line_captured(captured_msg)
+    assert captured.getvalue() == "<slot 4> 2024-01-02 03:04:05.123 hello\n"
+
+
+def test_slot_label_only_rendered_before_timestamp(monkeypatch, log_filepath):
+    """A label whose content was rstripped away still comes before the timestamp."""
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 100)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    created_at = datetime(2024, 1, 2, 3, 4, 5, 123000)
+    msg = _MessageInfo(stream, "<slot 4>", use_timestamp=True, created_at=created_at)
+
+    printer._write_line_terminal(msg)
+    assert stream.getvalue().startswith("<slot 4> 2024-01-02 03:04:05.123")
+
+    captured = _FakeTerminalStream(is_terminal=False)
+    captured_msg = _MessageInfo(
+        captured, "<slot 4>", use_timestamp=True, created_at=created_at
+    )
+    printer._write_line_captured(captured_msg)
+    assert captured.getvalue().startswith("<slot 4> 2024-01-02 03:04:05.123")
