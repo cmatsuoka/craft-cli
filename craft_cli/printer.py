@@ -126,12 +126,8 @@ def _fill_line(text: str) -> str:
     return text + " " * n_spaces
 
 
-def _format_term_line(
-    previous_line_end: str, text: str, spintext: str, *, ephemeral: bool
-) -> str:
-    """Format a line to print to the terminal."""
-    # fill with spaces until the very end, on one hand to clear a possible previous message,
-    # but also to always have the cursor at the very end
+def _truncate_text(text: str, spintext: str, *, ephemeral: bool) -> str:
+    """Truncate text to fit the terminal width, leaving room for the spinner."""
     width = _get_terminal_width()
     usable = width - len(spintext) - 1  # the 1 is the cursor itself
     if len(text) > usable:
@@ -145,6 +141,16 @@ def _format_term_line(
             if len(text) > usable:
                 text = text[: usable - 1] + "…"
 
+    return text
+
+
+def _format_term_line(
+    previous_line_end: str, text: str, spintext: str, *, ephemeral: bool
+) -> str:
+    """Format a line to print to the terminal."""
+    # fill with spaces until the very end, on one hand to clear a possible previous message,
+    # but also to always have the cursor at the very end
+    text = _truncate_text(text, spintext, ephemeral=ephemeral)
     return previous_line_end + _fill_line(text + spintext)
 
 
@@ -263,6 +269,16 @@ class Printer:
         # holder of the previous message
         self.prv_msg: _MessageInfo | None = None
 
+        # Serializes terminal writes only. Never acquire the spinner lock while
+        # holding this lock: the spinner thread holds its own lock while calling
+        # spin(), which needs this printer lock.
+        self._lock = threading.RLock()
+
+        self._block_stream: TextIO | None = None
+        self._block_rows: list[str] = []
+        self._global_ephemeral: tuple[str, str, bool] | None = None
+        self._region_rows = 0
+
         # open the log file (will be closed explicitly later)
         self.log = log_filepath.open("at", encoding="utf8")
 
@@ -317,10 +333,123 @@ class Printer:
         # Previous line was ended; complete it.
         return "\n"
 
-    def _write_line_terminal(
+    def _erase_region_locked(self) -> None:
+        """Erase the block region from the terminal, moving the cursor to its first row."""
+        if self._region_rows <= 0:
+            return
+        stream = self._block_stream
+        if (
+            stream is not None
+            and _stream_is_terminal(stream)
+            and _supports_ansi_escape_sequences()
+        ):
+            move = "\r"
+            if self._region_rows > 1:
+                move += f"\x1b[{self._region_rows - 1}A"
+            _safe_print(move + "\x1b[J", end="", flush=True, file=stream)
+        self._region_rows = 0
+
+    def _redraw_region_locked(self) -> None:
+        """Redraw the ephemeral global row and slot block lines."""
+        stream = self._block_stream
+        if stream is None:
+            return
+
+        rows: list[tuple[str, str]] = []
+        if self._global_ephemeral is not None:
+            text, spintext, _ = self._global_ephemeral
+            lines = text.split("\n")
+            for index, line in enumerate(lines):
+                rows.append((line, spintext if index == len(lines) - 1 else ""))
+        for row in self._block_rows:
+            rows.extend((line, "") for line in row.split("\n"))
+
+        if not rows:
+            self._erase_region_locked()
+            return
+
+        if not (_stream_is_terminal(stream) and _supports_ansi_escape_sequences()):
+            for text, spintext in rows:
+                _safe_print(f"{text}{spintext}", file=stream, flush=True)
+            self._region_rows = 0
+            return
+
+        old_rows = self._region_rows
+        if old_rows > len(rows):
+            self._erase_region_locked()
+            old_rows = 0
+
+        move = ""
+        if old_rows > 0:
+            move = "\r"
+            if old_rows > 1:
+                move += f"\x1b[{old_rows - 1}A"
+
+        pieces = [move]
+        for index, (text, spintext) in enumerate(rows):
+            if index:
+                pieces.append("\n")
+            pieces.append("\r")
+            pieces.append(_format_term_line("", text, spintext, ephemeral=True))
+        _safe_print("".join(pieces), end="", flush=True, file=stream)
+        self._region_rows = len(rows)
+
+    def _redraw_block(self, rows: list[str], *, stream: TextIO | None = None) -> None:
+        """Draw or redraw a block of static lines on the terminal."""
+        with self._lock:
+            target = (
+                stream if stream is not None else (self._block_stream or sys.stderr)
+            )
+            if self._block_stream is not None and self._block_stream is not target:
+                self._erase_region_locked()
+                self._block_rows = []
+                self._global_ephemeral = None
+                self._block_stream = None
+                self._region_rows = 0
+                self.unfinished_stream = None
+                self.prv_msg = None
+
+            if rows:
+                self._block_stream = target
+                self._block_rows = list(rows)
+                self._redraw_region_locked()
+            else:
+                self._erase_region_locked()
+                self._block_rows = []
+                self._global_ephemeral = None
+                self._block_stream = None
+                self._region_rows = 0
+                self.unfinished_stream = None
+                self.prv_msg = None
+
+    def _finalize_block_locked(self) -> None:
+        """Finish drawing the block, leaving the cursor on the line below it."""
+        if (
+            self._global_ephemeral is not None
+            and self._region_rows > 0
+            and self._block_stream is not None
+            and _stream_is_terminal(self._block_stream)
+            and _supports_ansi_escape_sequences()
+        ):
+            self._global_ephemeral = None
+            self._redraw_region_locked()
+        if (
+            self._block_stream is not None
+            and self._region_rows > 0
+            and not getattr(self._block_stream, "closed", False)
+        ):
+            _safe_print(flush=True, file=self._block_stream)
+        self._block_stream = None
+        self._block_rows = []
+        self._global_ephemeral = None
+        self._region_rows = 0
+        self.unfinished_stream = None
+        self.prv_msg = None
+
+    def _write_line_terminal_locked(
         self, message: _MessageInfo, *, spintext: str = ""
     ) -> None:
-        """Write a simple line message to the screen."""
+        """Write a simple line message to the screen with the printer lock held."""
         # prepare the text with (maybe) the timestamp and remove trailing spaces
         text = self._get_prefixed_message_text(message).rstrip()
 
@@ -329,6 +458,25 @@ class Printer:
                 sep=" ", timespec="milliseconds"
             )
             text = f"{timestamp_str} {text}"
+
+        if (
+            self._block_stream is not None
+            and message.stream is self._block_stream
+            and self._block_rows
+        ):
+            if spintext or (message.ephemeral and not message.end_line):
+                self._global_ephemeral = (text, spintext, message.ephemeral)
+                self._redraw_region_locked()
+                self.unfinished_stream = message.stream
+                return
+
+            self._erase_region_locked()
+            self._global_ephemeral = None
+            for line_text in text.split("\n"):
+                _safe_print(line_text, file=message.stream, flush=True)
+            self._redraw_region_locked()
+            self.unfinished_stream = None
+            return
 
         previous_line_end = self._get_line_end(spintext)
         if (
@@ -343,21 +491,6 @@ class Printer:
         if self.prv_msg and previous_line_end == "\n":
             previous_line_end = ""
             _safe_print(flush=True, file=self.prv_msg.stream)
-
-        # fill with spaces until the very end, on one hand to clear a possible previous message,
-        # but also to always have the cursor at the very end
-        width = _get_terminal_width()
-        usable = width - len(spintext) - 1  # the 1 is the cursor itself
-        if len(text) > usable:
-            if message.ephemeral:
-                text = text[: usable - 1] + "…"
-            elif spintext:
-                # we need to rewrite the message with the spintext, use only the last line for
-                # multiline messages, and ensure (again) that the last real line fits
-                remaining_for_last_line = len(text) % width
-                text = text[-remaining_for_last_line:]
-                if len(text) > usable:
-                    text = text[: usable - 1] + "…"
 
         # We don't need to rewrite the same ephemeral message repeatedly.
         should_overwrite = spintext or message.end_line or not message.ephemeral
@@ -374,25 +507,38 @@ class Printer:
         else:
             self.unfinished_stream = message.stream
 
+    def _write_line_terminal(
+        self, message: _MessageInfo, *, spintext: str = ""
+    ) -> None:
+        """Write a simple line message to the screen."""
+        with self._lock:
+            self._write_line_terminal_locked(message, spintext=spintext)
+
     def _write_line_captured(self, message: _MessageInfo) -> None:
         """Write a simple line message to a captured output."""
-        # prepare the text with (maybe) the timestamp
-        if message.use_timestamp:
-            timestamp_str = message.created_at.isoformat(
-                sep=" ", timespec="milliseconds"
-            )
-            text = timestamp_str + " " + message.text
-        else:
-            text = message.text
+        with self._lock:
+            # prepare the text with (maybe) the timestamp
+            if message.use_timestamp:
+                timestamp_str = message.created_at.isoformat(
+                    sep=" ", timespec="milliseconds"
+                )
+                text = timestamp_str + " " + message.text
+            else:
+                text = message.text
 
-        _safe_print(
-            text,
-            file=message.stream,
-            flush=message.stream in (sys.stdout, sys.stderr),
-        )
+            _safe_print(
+                text,
+                file=message.stream,
+                flush=message.stream in (sys.stdout, sys.stderr),
+            )
 
     def _write_bar_terminal(self, message: _MessageInfo) -> None:
         """Write a progress bar to the screen."""
+        with self._lock:
+            self._write_bar_terminal_locked(message)
+
+    def _write_bar_terminal_locked(self, message: _MessageInfo) -> None:
+        """Write a progress bar to the screen with the printer lock held."""
         # prepare the text with (maybe) the timestamp
         if message.use_timestamp:
             timestamp_str = message.created_at.isoformat(
@@ -487,22 +633,28 @@ class Printer:
         if msg.bar_progress is None:
             # regular message, send it to the spinner and write it
             self.spinner.supervise(msg)
-            write_line(msg)
+            with self._lock:
+                write_line(msg)
+                self.prv_msg = msg
         else:
             # progress bar, send None to the spinner (as it's not a "spinnable" message)
             # and write it
             self.spinner.supervise(None)
-            write_bar(msg)
-        self.prv_msg = msg
+            with self._lock:
+                write_bar(msg)
+                self.prv_msg = msg
 
     def _log(self, message: _MessageInfo) -> None:
         """Write the line message to the log file."""
         timestamp_str = message.created_at.isoformat(sep=" ", timespec="milliseconds")
-        for line in message.text.split("\n"):
-            self.log.write(f"{timestamp_str} {line}\n")
-        # Flush the file: protect a bit in case of crashes, and multiprocess-based
-        # parallelism.
-        self.log.flush()
+        with self._lock:
+            if self.stopped or self.log.closed:
+                return
+            for line in message.text.split("\n"):
+                self.log.write(f"{timestamp_str} {line}\n")
+            # Flush the file: protect a bit in case of crashes, and multiprocess-based
+            # parallelism.
+            self.log.flush()
 
     def spin(self, message: _MessageInfo, spintext: str) -> None:
         """Write a line message including a spin text, only to a terminal."""
@@ -573,25 +725,33 @@ class Printer:
         if self.stopped:
             # Safe no-op
             return
-        if not TESTMODE:
-            if self.spinner.is_alive():
-                self.spinner.stop()
-            if _supports_ansi_escape_sequences() and _stream_is_terminal(sys.stderr):
+        if not TESTMODE and self.spinner.is_alive():
+            self.spinner.stop()
+        with self._lock:
+            if self.stopped:
+                return
+            if self._block_stream is not None:
+                self._finalize_block_locked()
+            if (
+                not TESTMODE
+                and _supports_ansi_escape_sequences()
+                and _stream_is_terminal(sys.stderr)
+            ):
                 _safe_print(ANSI_SHOW_CURSOR, end="", file=sys.stderr, flush=True)
-        if self.unfinished_stream is not None and not self.unfinished_stream.closed:
-            # With unfinished_stream set, the prv_msg object is valid.
-            if self.prv_msg is not None and self.prv_msg.ephemeral:
-                # If the last printed message is of 'ephemeral' type, the stop
-                # request must clean and reset the line.
-                cleaner = " " * (_get_terminal_width() - 1)
-                line = "\r" + cleaner + "\r"
-                _safe_print(line, end="", flush=True, file=self.prv_msg.stream)
-            else:
-                # The last printed message is permanent. Leave the cursor on
-                # the next clean line.
-                _safe_print(flush=True, file=self.unfinished_stream)
-        self.log.close()
-        self.stopped = True
+            if self.unfinished_stream is not None and not self.unfinished_stream.closed:
+                # With unfinished_stream set, the prv_msg object is valid.
+                if self.prv_msg is not None and self.prv_msg.ephemeral:
+                    # If the last printed message is of 'ephemeral' type, the stop
+                    # request must clean and reset the line.
+                    cleaner = " " * (_get_terminal_width() - 1)
+                    line = "\r" + cleaner + "\r"
+                    _safe_print(line, end="", flush=True, file=self.prv_msg.stream)
+                else:
+                    # The last printed message is permanent. Leave the cursor on
+                    # the next clean line.
+                    _safe_print(flush=True, file=self.unfinished_stream)
+            self.log.close()
+            self.stopped = True
 
     def set_secrets(self, secrets: list[str]) -> None:
         """Set the list of strings that should be masked out in all outputs."""

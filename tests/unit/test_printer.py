@@ -1680,3 +1680,332 @@ def test_unfinished_stream_closed(log_filepath, mocker):
     # unfinished message on the (now closed) stream.
     stream.close()
     printer.stop()
+
+
+class _FakeTerminalStream(StringIO):
+    def __init__(self, *, is_terminal: bool = True) -> None:
+        super().__init__()
+        self._is_terminal = is_terminal
+
+    def isatty(self) -> bool:
+        return self._is_terminal
+
+    def clear(self) -> None:
+        self.seek(0)
+        self.truncate(0)
+
+
+def _lock_is_held(lock) -> bool:
+    return bool(lock._is_owned())
+
+
+def _install_lock_spy(monkeypatch, printer):
+    states: list[bool] = []
+    original_safe_print = printermod._safe_print
+
+    def spy(*args, **kwargs):
+        states.append(_lock_is_held(printer._lock))
+        return original_safe_print(*args, **kwargs)
+
+    monkeypatch.setattr(printermod, "_safe_print", spy)
+    return states
+
+
+def test_redraw_block_cursor_up_rows_minus_one(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer._redraw_block(["one", "two", "three"], stream=stream)
+    assert stream.getvalue() == "\rone\x1b[K\n\rtwo\x1b[K\n\rthree\x1b[K"
+
+    stream.clear()
+    printer._redraw_block(["one'", "two'", "three'"], stream=stream)
+    assert stream.getvalue() == ("\r\x1b[2A\rone'\x1b[K\n\rtwo'\x1b[K\n\rthree'\x1b[K")
+    assert "\x1b[3A" not in stream.getvalue()
+
+
+def test_redraw_block_ephemeral_global_overwrites_in_place(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer._redraw_block(["slot0", "slot1"], stream=stream)
+    stream.clear()
+
+    printer.show(stream, "global one", ephemeral=True, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[1A\rglobal one\x1b[K\n\rslot0\x1b[K\n\rslot1\x1b[K"
+    )
+
+    stream.clear()
+    printer.show(stream, "global two", ephemeral=True, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[2A\rglobal two\x1b[K\n\rslot0\x1b[K\n\rslot1\x1b[K"
+    )
+
+
+def test_redraw_block_permanent_global_erases_and_redraws(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer._redraw_block(["slot0", "slot1"], stream=stream)
+    printer.show(stream, "global", ephemeral=True, avoid_logging=True)
+    stream.clear()
+
+    printer.show(stream, "permanent", avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[2A\x1b[Jpermanent\n\rslot0\x1b[K\n\rslot1\x1b[K"
+    )
+
+
+def test_redraw_block_ansi_less_fallback(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: False)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer._redraw_block(["one", "two"], stream=stream)
+    assert stream.getvalue() == "one\ntwo\n"
+
+    stream.clear()
+    printer._redraw_block(["three"], stream=stream)
+    assert stream.getvalue() == "three\n"
+
+
+def test_redraw_block_non_terminal_fallback(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream(is_terminal=False)
+    printer = Printer(log_filepath)
+
+    printer._redraw_block(["one", "two"], stream=stream)
+    assert stream.getvalue() == "one\ntwo\n"
+
+
+def test_show_while_spinner_spinning_does_not_deadlock(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_SPINNER_THRESHOLD", 0.01)
+    monkeypatch.setattr(printermod, "_SPINNER_DELAY", 0.01)
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer.show(stream, "long running", avoid_logging=True)
+    deadline = time.monotonic() + 2
+    while not printer.spinner.lock.locked() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert printer.spinner.lock.locked()
+
+    finished = threading.Event()
+
+    def worker() -> None:
+        for i in range(5):
+            printer.show(stream, f"message {i}", avoid_logging=True)
+        finished.set()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert finished.wait(timeout=5)
+    finally:
+        thread.join(timeout=5)
+        printer.stop()
+    assert not thread.is_alive()
+
+
+def test_write_line_terminal_holds_lock(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    states = _install_lock_spy(monkeypatch, printer)
+
+    printer._write_line_terminal(_MessageInfo(stream, "text"))
+
+    assert states
+    assert all(states)
+
+
+def test_redraw_block_holds_lock(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    states = _install_lock_spy(monkeypatch, printer)
+
+    printer._redraw_block(["one", "two"], stream=stream)
+
+    assert states
+    assert all(states)
+
+
+def test_progress_bar_holds_lock(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    states = _install_lock_spy(monkeypatch, printer)
+
+    printer.progress_bar(stream, "progress", progress=1, total=2, use_timestamp=False)
+
+    assert states
+    assert all(states)
+
+
+def test_stop_cleanup_holds_lock(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer._write_line_terminal(_MessageInfo(stream, "unfinished", ephemeral=True))
+    states = _install_lock_spy(monkeypatch, printer)
+
+    printer.stop()
+
+    assert states
+    assert all(states)
+
+
+def test_stop_block_finalize_holds_lock(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer._redraw_block(["one", "two"], stream=stream)
+    states = _install_lock_spy(monkeypatch, printer)
+
+    printer.stop()
+
+    assert states
+    assert all(states)
+
+
+def test_concurrent_writes_are_serialized(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    original_safe_print = printermod._safe_print
+    entered: list[int] = []
+    active = 0
+    max_active = 0
+    first_entered = threading.Event()
+    release = threading.Event()
+
+    def slow_print(*args, **kwargs):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        entered.append(threading.get_ident())
+        try:
+            if len(entered) == 1:
+                first_entered.set()
+                release.wait(timeout=2)
+            original_safe_print(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(printermod, "_safe_print", slow_print)
+
+    def write(text: str) -> None:
+        printer._write_line_terminal(_MessageInfo(stream, text))
+
+    thread1 = threading.Thread(target=write, args=("first",))
+    thread2 = threading.Thread(target=write, args=("second",))
+    thread1.start()
+    assert first_entered.wait(timeout=2)
+    thread2.start()
+    time.sleep(0.05)
+    assert len(entered) == 1
+    release.set()
+    thread1.join(timeout=2)
+    thread2.join(timeout=2)
+
+    assert not thread1.is_alive()
+    assert not thread2.is_alive()
+    assert len(entered) == 2
+    assert max_active == 1
+
+
+def test_redraw_block_truncates_long_rows(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 10)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+
+    printer._redraw_block(["1234567890extra", "two"], stream=stream)
+    assert stream.getvalue() == "\r12345678…\x1b[K\n\rtwo\x1b[K"
+
+    stream.clear()
+    printer._redraw_block(["three", "four"], stream=stream)
+    assert stream.getvalue().startswith("\r\x1b[1A")
+    assert "\x1b[2A" not in stream.getvalue()
+
+
+def test_redraw_block_multiline_ephemeral_global(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer._redraw_block(["slot0", "slot1"], stream=stream)
+
+    stream.clear()
+    printer.show(stream, "line1\nline2", ephemeral=True, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[1A\rline1\x1b[K\n\rline2\x1b[K\n\rslot0\x1b[K\n\rslot1\x1b[K"
+    )
+
+    stream.clear()
+    printer.show(stream, "short", ephemeral=True, avoid_logging=True)
+    assert stream.getvalue() == (
+        "\r\x1b[3A\x1b[J\rshort\x1b[K\n\rslot0\x1b[K\n\rslot1\x1b[K"
+    )
+
+
+def test_stop_clears_ephemeral_global_from_block(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer._redraw_block(["slot0", "slot1"], stream=stream)
+    printer.show(stream, "global", ephemeral=True, avoid_logging=True)
+    stream.clear()
+
+    printer.stop()
+
+    assert stream.getvalue() == ("\r\x1b[2A\x1b[J\rslot0\x1b[K\n\rslot1\x1b[K\n")
+    assert printer._global_ephemeral is None
+    assert printer._block_rows == []
+
+
+def test_log_after_stop_is_ignored(log_filepath):
+    printer = Printer(log_filepath)
+    msg = _MessageInfo(sys.stderr, "text")
+    printer.stop()
+
+    printer._log(msg)
+
+
+def test_show_writes_and_updates_previous_message_atomically(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    original = printer._write_line_terminal
+    observed: list[tuple[bool, _MessageInfo | None]] = []
+
+    def spy(message, *, spintext=""):
+        observed.append((_lock_is_held(printer._lock), printer.prv_msg))
+        return original(message, spintext=spintext)
+
+    monkeypatch.setattr(printer, "_write_line_terminal", spy)
+    printer.show(stream, "text", avoid_logging=True)
+
+    assert observed == [(True, None)]
+    assert printer.prv_msg is not None
