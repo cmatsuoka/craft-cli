@@ -1711,6 +1711,24 @@ def _install_lock_spy(monkeypatch, printer):
     return states
 
 
+def test_reset_terminal_style_locked(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    original_reset = printermod.reset_terminal_style
+    states: list[bool] = []
+
+    def reset_spy(target):
+        states.append(_lock_is_held(printer._lock))
+        original_reset(target)
+
+    monkeypatch.setattr(printermod, "reset_terminal_style", reset_spy)
+    printer.reset_terminal_style(stream)
+
+    assert stream.getvalue() == printermod.ANSI_RESET
+    assert states == [True]
+
+
 def test_redraw_block_cursor_up_rows_minus_one(monkeypatch, log_filepath):
     monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
     monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
@@ -2126,9 +2144,11 @@ def test_slot_progress_ansi_less_fallback(monkeypatch, log_filepath):
     printer.show(stream, "one", ephemeral=True, slot=0, avoid_logging=True)
     assert stream.getvalue() == "  one\n"
 
-    stream.clear()
     printer.show(stream, "two", ephemeral=True, slot=1, avoid_logging=True)
     assert stream.getvalue() == "  one\n  two\n"
+
+    printer.show(stream, "one again", ephemeral=True, slot=0, avoid_logging=True)
+    assert stream.getvalue() == "  one\n  two\n  one again\n"
 
 
 def test_finalize_block_moves_below_slots_and_allows_error_line(

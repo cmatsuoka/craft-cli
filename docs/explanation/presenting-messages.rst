@@ -49,11 +49,42 @@ ones, use ``permanent=True``.
 
 ::
 
-    def progress(self, text: str, permanent: bool = False) -> None:
+    def progress(self, text: str, permanent: bool = False, *, slot: int | None = None) -> None:
 
 E.g.::
 
     emit.progress("Assembling stuff...")
+
+
+Parallel progress slots
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+In a multi-step or parallel operation, a progress message can update one line in a
+pinned block at the bottom of the terminal by passing a slot number. Each distinct slot
+number registers a line. The first message for a slot creates its line, and later
+messages replace that slot's line with the new text. Slots are displayed in numeric
+order regardless of the order in which they first report. A slot's line keeps its last
+message until the block ends when the emitter stops or reports an error; there is no
+separate call to finish an individual slot.
+
+E.g.::
+
+    emit.progress("Pulling sources", slot=0)
+    emit.progress("Building dependencies", slot=1)
+    emit.progress("Pulling sources: done", slot=0)
+
+Messages without a ``slot`` are global. On a terminal with ANSI escape support, an
+ephemeral global progress message occupies the row above the slot block and is
+overwritten in place by later ephemeral global messages. A permanent global progress
+message, or a permanent message such as ``emit.message()``, is printed permanently
+above the slot block, and the block is redrawn below it.
+
+On a terminal without ANSI escape support, the block cannot be redrawn incrementally, so
+each slot update is written as a permanent line with the reserved slot prefix. When the
+output stream is not a terminal, for example when it is redirected to a file, each slot
+update is written as a permanent line of the form ``<slot N> text``. Both are degraded
+forms that keep the content readable. Output without ``slot`` keeps the single-line
+behavior.
 
 
 Progress bar
@@ -155,6 +186,33 @@ E.g.::
 
     with emit.open_stream("Running ls") as stream:
         subprocess.run(["ls", "-l"], stdout=stream, stderr=stream)
+
+
+Slot context
+~~~~~~~~~~~~
+
+The ``slot_context`` context manager marks logging records and subprocess output captured
+by ``open_stream`` as belonging to a slot. It does not tag direct emitter calls such as
+``emit.verbose()`` or ``emit.message()``. It is available both on the emitter and as a
+module-level function in ``craft_cli.messages``.
+
+::
+
+    def slot_context(self, slot: int) -> Generator[None, None, None]:
+
+E.g.::
+
+    with emit.slot_context(1):
+        logging.info("Build step started")
+        with emit.open_stream("Running compiler") as stream:
+            subprocess.run(["make"], stdout=stream, stderr=stream)
+
+Tagged output that is shown on screen starts with ``<slot N>``, before any timestamp in
+modes that show timestamps. Output produced without an active slot context is unchanged.
+
+The slot context applies only to the current thread and context. It is not inherited by
+threads or forked worker processes, and it does not tag parallel-worker output that is
+captured and replayed later by the parent process.
 
 
 Emitter modes and startup

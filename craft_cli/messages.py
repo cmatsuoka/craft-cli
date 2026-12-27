@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, TextIO, TypeVar, cast
 
 import platformdirs
 
-from craft_cli import errors, printer
+from craft_cli import errors
 from craft_cli.printer import Printer
 
 if TYPE_CHECKING:
@@ -376,6 +376,7 @@ class _StreamContextManager:
         ephemeral_mode: bool,  # noqa: FBT001 (boolean positional arg)
         slot: int | None = None,
     ) -> None:
+        self.printer = printer
         # prepare the printer flags for the initial message and everything produced
         # by the pipe reader
         printer_flags = {
@@ -405,7 +406,7 @@ class _StreamContextManager:
         exc_tb: TracebackType | None,
     ) -> Literal[False]:
         self.pipe_reader.stop()
-        printer.reset_terminal_style(self.pipe_reader.stream)
+        self.printer.reset_terminal_style(self.pipe_reader.stream)
         return False  # do not consume any exception
 
 

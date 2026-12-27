@@ -29,6 +29,9 @@ New features:
 - Add a :py:meth:`~craft_cli.messages.Emitter.slot_context` context manager
   (also available as ``craft_cli.messages.slot_context``) to tag logging
   records and captured subprocess output with the active slot number.
+- Slot progress output falls back to permanent ``<slot N> text`` lines when
+  the output stream is not a terminal, and each slot update is appended as a
+  permanent line when the terminal does not support ANSI escape sequences.
 
 .. _release-3.5.0:
 

@@ -544,10 +544,16 @@ class Printer:
             spintext=spintext,
             width=len(_SLOT_PREFIX) + len(text),
         )
-        self._redraw_region_locked()
         if _stream_is_terminal(message.stream) and _supports_ansi_escape_sequences():
+            self._redraw_region_locked()
             self.unfinished_stream = message.stream
         else:
+            # The region cannot be redrawn in place: append this slot's update as
+            # a permanent line instead of reprinting the whole block (which would
+            # duplicate unchanged lines).
+            _safe_print(
+                f"{_SLOT_PREFIX}{text}{spintext}", file=message.stream, flush=True
+            )
             self.unfinished_stream = None
 
     def _write_line_terminal_locked(
@@ -875,6 +881,11 @@ class Printer:
                     _safe_print(flush=True, file=self.unfinished_stream)
             self.log.close()
             self.stopped = True
+
+    def reset_terminal_style(self, stream: TextIO | None) -> None:
+        """Reset ANSI terminal style on the given stream, serialized with writes."""
+        with self._lock:
+            reset_terminal_style(stream)
 
     def set_secrets(self, secrets: list[str]) -> None:
         """Set the list of strings that should be masked out in all outputs."""
