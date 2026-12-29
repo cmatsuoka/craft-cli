@@ -533,6 +533,7 @@ class Emitter:
         self._streaming_brief = False
         self._docs_base_url: str | None = None
         self._slots_used = False
+        self._slots: int | None = None
 
     def init(
         self,
@@ -543,6 +544,7 @@ class Emitter:
         *,
         streaming_brief: bool = False,
         docs_base_url: str | None = None,
+        slots: int | None = None,
     ) -> None:
         """Initialize the emitter; this must be called once and before emitting any messages.
 
@@ -550,6 +552,11 @@ class Emitter:
             progress messages when using BRIEF mode (see example 29).
         :param docs_base_url: The base address of the documentation, for error reporting
             purposes.
+        :param slots: The total number of parallel progress slots, including slot 0
+            (the main slot). Messages targeting a slot outside ``0..slots-1``, or a
+            negative slot, are ignored on screen but still written to the log file. If
+            not provided, only negative slot numbers are rejected; see
+            :meth:`set_slots` for applications that learn the slot count later.
         """
         if self._initiated:
             if TESTMODE:
@@ -560,6 +567,7 @@ class Emitter:
         self._greeting = greeting
         self._streaming_brief = streaming_brief
         self._slots_used = False
+        self._slots = slots
 
         self._docs_base_url = docs_base_url
         if docs_base_url and docs_base_url.endswith("/"):
@@ -612,6 +620,27 @@ class Emitter:
                     avoid_logging=True,
                     end_line=True,
                 )
+
+    @_active_guard()
+    def set_slots(self, slots: int | None) -> None:
+        """Set the number of parallel progress slots after initialization.
+
+        An alternative to passing ``slots`` to :meth:`init` for applications that only
+        know the slot count later, such as when it comes from command-line arguments
+        parsed after the emitter was initialized.
+
+        :param slots: The total number of slots, including slot 0 (the main slot);
+            see :meth:`init`.
+        """
+        self._slots = slots
+
+    def _slot_is_valid(self, slot: int) -> bool:
+        """Return whether a slot number targets a known slot."""
+        if slot < 0:
+            return False
+        if self._slots is None:
+            return True
+        return slot < self._slots
 
     @_active_guard()
     def message(self, text: str) -> None:
@@ -739,15 +768,22 @@ class Emitter:
         next ones, use 'permanent=True'.
 
         If a slot number is provided, the message updates that slot's line in the parallel
-        progress block instead of using the global progress line.
+        progress block instead of using the global progress line. Slot numbers outside
+        the range declared at initialization (or negative ones) are ignored on screen but
+        still written to the log file.
 
         These messages will be truncated to the terminal's width, and overwritten by the next
         line (unless verbose/trace mode).
         """
         stream, use_timestamp, ephemeral = self._get_progress_params(permanent)
 
-        if self._streaming_brief:
-            # Clear the "new thing" prefix, as this is a new progress message.
+        if slot is not None and not self._slot_is_valid(slot):
+            # Ignore unknown slots on screen; the message still reaches the log file.
+            stream = None
+
+        if self._streaming_brief and slot is None:
+            # Clear the "new thing" prefix, as this is a new global progress message.
+            # Slot updates leave the prefix alone: they do not replace it either.
             self._printer.set_terminal_prefix("")
 
         if slot is not None:
@@ -765,9 +801,29 @@ class Emitter:
                 stream, text, ephemeral=ephemeral, use_timestamp=use_timestamp
             )
 
-        if self._mode == EmitterMode.BRIEF and ephemeral and self._streaming_brief:
+        if (
+            slot is None
+            and self._mode == EmitterMode.BRIEF
+            and ephemeral
+            and self._streaming_brief
+        ):
             # Set the "progress prefix" for upcoming non-permanent messages.
             self._printer.set_terminal_prefix(text)
+
+    @_active_guard()
+    def slot_done(self, slot: int, ok: bool = True) -> None:  # noqa: FBT001, FBT002
+        """Mark a slot's action as finished, so its line shows a final status glyph.
+
+        The slot line keeps its last text, shown with a check mark when ``ok`` is true
+        or a cross when it is false, until a new :meth:`progress` call reuses the slot.
+        Unknown or negative slot numbers are ignored.
+
+        :param slot: The slot number to mark as done.
+        :param ok: Whether the slot's action finished successfully.
+        """
+        if not self._slot_is_valid(slot):
+            return
+        self._printer.slot_done(slot, ok=ok)
 
     @_active_guard()
     def progress_bar(
@@ -831,8 +887,12 @@ class Emitter:
         by :meth:`open_stream` in the current context. Direct emitter calls, such
         as :meth:`verbose` or :meth:`message`, are not tagged. Parallel worker
         output captured and replayed later is out of scope for this API and needs
-        slot-labelled messages from craft-parts.
+        slot-labelled messages from craft-parts. Unknown or negative slot numbers
+        do not tag the context.
         """
+        if not self._slot_is_valid(slot):
+            yield
+            return
         with slot_context(slot):
             yield
 

@@ -32,6 +32,21 @@ New features:
 - Slot progress output falls back to permanent ``<slot N> text`` lines when
   the output stream is not a terminal, and each slot update is appended as a
   permanent line when the terminal does not support ANSI escape sequences.
+- Slot progress updates stop the busy spinner so it cannot overwrite the slot
+  block, ignore repeated identical updates, and leave the
+  ``streaming_brief`` progress prefix untouched.
+- Add a ``slots`` parameter to
+  :py:meth:`~craft_cli.messages.Emitter.init` (and a
+  :py:meth:`~craft_cli.messages.Emitter.set_slots` method for applications
+  that learn the slot count after initialization) declaring the total number
+  of parallel progress slots, including slot 0. Progress messages for unknown
+  or negative slots are ignored on screen and only written to the log file.
+- Animate active worker slot lines with a braille spinner and an elapsed-time
+  suffix in their reserved status prefix. The main slot (0) line starts at the
+  first column with no status glyph.
+- Add a :py:meth:`~craft_cli.messages.Emitter.slot_done` method to mark a
+  slot's action as finished: its line shows a check mark, or a cross when
+  ``ok=False``, until a new progress message reuses the slot.
 
 .. _release-3.5.0:
 

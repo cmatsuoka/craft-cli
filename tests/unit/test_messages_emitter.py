@@ -1555,6 +1555,126 @@ def test_progress_with_slot_passes_slot_to_printer(get_initiated_emitter):
     ]
 
 
+def test_progress_with_slot_does_not_set_streaming_brief_prefix(
+    get_initiated_emitter,
+):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF, streaming_brief=True)
+    emitter.progress("slot text", slot=2)
+
+    # neither the clear nor the set happens: the previous global progress prefix
+    # (if any) keeps decorating streamed log records
+    assert emitter.printer_calls == [
+        call().show(
+            sys.stderr,
+            "slot text",
+            use_timestamp=False,
+            ephemeral=True,
+            slot=2,
+        ),
+    ]
+
+
+def test_streaming_brief_prefix_survives_slot_progress(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF, streaming_brief=True)
+    emitter.progress("global work")
+    emitter.printer_calls.clear()
+
+    emitter.progress("slot text", slot=1)
+    assert emitter.printer_calls == [
+        call().show(
+            sys.stderr,
+            "slot text",
+            use_timestamp=False,
+            ephemeral=True,
+            slot=1,
+        ),
+    ]
+
+    emitter.printer_calls.clear()
+    emitter.progress("more global")
+    assert emitter.printer_calls == [
+        call().set_terminal_prefix(""),
+        call().show(
+            sys.stderr,
+            "more global",
+            use_timestamp=False,
+            ephemeral=True,
+        ),
+        call().set_terminal_prefix("more global"),
+    ]
+
+
+def test_progress_ignores_invalid_slots_on_screen(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF, slots=3)
+
+    emitter.progress("negative", slot=-1)
+    emitter.progress("too big", slot=3)
+
+    # invalid slots are log-only (stream=None) and do not open a slot block
+    assert emitter.printer_calls == [
+        call().show(None, "negative", use_timestamp=False, ephemeral=True, slot=-1),
+        call().show(None, "too big", use_timestamp=False, ephemeral=True, slot=3),
+    ]
+    assert not emitter._slots_used
+
+    emitter.printer_calls.clear()
+    emitter.progress("valid", slot=2)
+    assert emitter.printer_calls == [
+        call().show(
+            sys.stderr,
+            "valid",
+            use_timestamp=False,
+            ephemeral=True,
+            slot=2,
+        ),
+    ]
+    assert emitter._slots_used
+
+
+def test_set_slots_updates_the_valid_range(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF)
+
+    # no range configured: any non-negative slot is accepted
+    emitter.progress("any", slot=7)
+    assert emitter.printer_calls == [
+        call().show(
+            sys.stderr,
+            "any",
+            use_timestamp=False,
+            ephemeral=True,
+            slot=7,
+        ),
+    ]
+
+    emitter.set_slots(3)
+    emitter.printer_calls.clear()
+    emitter.progress("ignored", slot=7)
+    assert emitter.printer_calls == [
+        call().show(None, "ignored", use_timestamp=False, ephemeral=True, slot=7),
+    ]
+
+
+def test_slot_done_passes_to_printer(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF)
+
+    emitter.slot_done(2)
+    emitter.slot_done(3, ok=False)
+
+    assert emitter.printer_calls == [
+        call().slot_done(2, ok=True),
+        call().slot_done(3, ok=False),
+    ]
+
+
+def test_slot_done_ignores_invalid_slots(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF, slots=3)
+
+    emitter.slot_done(-1)
+    emitter.slot_done(3)
+
+    assert emitter.printer_calls == []
+
+
 def test_progress_with_slot_in_quiet_mode_logs_only(get_initiated_emitter):
     emitter = get_initiated_emitter(EmitterMode.QUIET)
     emitter.progress("slot text", slot=2)
@@ -1628,5 +1748,17 @@ def test_slot_context_restores_previous_context(get_initiated_emitter):
         assert messages._active_slot.get() == 1
         with emitter.slot_context(2):
             assert messages._active_slot.get() == 2
+        assert messages._active_slot.get() == 1
+    assert messages._active_slot.get() is None
+
+
+def test_slot_context_ignores_invalid_slot(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.VERBOSE, slots=2)
+
+    with emitter.slot_context(5):
+        assert messages._active_slot.get() is None
+    with emitter.slot_context(-1):
+        assert messages._active_slot.get() is None
+    with emitter.slot_context(1):
         assert messages._active_slot.get() == 1
     assert messages._active_slot.get() is None

@@ -57,11 +57,21 @@ ANSI_RESET = "\x1b[0m"
 # Width reserved at the start of each slot line for the slot status glyph.
 _SLOT_PREFIX = "  "
 
+# The main slot (0) orchestrates the operation; its line has no status glyph.
+_MAIN_SLOT = 0
+
+# Braille frames cycled in the reserved prefix while a slot is active (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏).
+_SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+# Status glyphs shown in the reserved prefix when a slot finishes.
+_SLOT_DONE_GLYPH = "✓"
+_SLOT_FAILED_GLYPH = "✗"
+
 # Slot label prefix embedded in verbose/debug text by the logging handler or
 # stream pipe reader. It must be rendered before any timestamp. The trailing
 # space is optional because show() rstrips the text, which can leave a bare
 # label when the message content is empty.
-_SLOT_LABEL_RE = re.compile(r"^(<slot \d+>)(?: |$)")
+_SLOT_LABEL_RE = re.compile(r"^(<slot -?\d+>)(?: |$)")
 
 
 def _split_slot_label(text: str) -> tuple[str, str]:
@@ -121,7 +131,10 @@ class _SlotLine:
     text: str
     spintext: str = ""
     done: bool = False
+    failed: bool = False
     width: int = 0
+    # When the current action started, for the elapsed-time suffix of active lines.
+    activated_at: float = field(default_factory=time.time)
 
 
 @lru_cache
@@ -251,9 +264,20 @@ class _Spinner(threading.Thread):
         prv_msg = None
         t_init = time.time()
         while prv_msg is not self.stop_flag:
+            # While slot lines are animating, tick at the animation rate instead of
+            # waiting out the full supervision threshold.
+            timeout = (
+                _SPINNER_DELAY
+                if self.printer.slots_animatable()
+                else _SPINNER_THRESHOLD
+            )
             try:
-                new_msg = self.queue.get(timeout=_SPINNER_THRESHOLD)
+                new_msg = self.queue.get(timeout=timeout)
             except queue.Empty:
+                if self.printer.slots_animatable():
+                    with self.lock:
+                        self.printer.animate_slots()
+                    continue
                 # waited too much, start to show a spinner (if have a previous message) until
                 # we have further info
                 if prv_msg is None or prv_msg.end_line:
@@ -288,6 +312,10 @@ class _Spinner(threading.Thread):
         self.lock.acquire()
         self.lock.release()
 
+    def wake(self) -> None:
+        """Wake the supervision loop so it can switch to the animation cadence."""
+        self.queue.put(None)
+
     def stop(self) -> None:
         """Stop self."""
         self.queue.put(self.stop_flag)
@@ -317,6 +345,9 @@ class Printer:
         self._slot_lines: dict[int, _SlotLine] = {}
         self._global_ephemeral: tuple[str, str, bool] | None = None
         self._region_rows = 0
+
+        # Current braille frame for the active slot lines.
+        self._spin_frame = 0
 
         # open the log file (will be closed explicitly later)
         self.log = log_filepath.open("at", encoding="utf8")
@@ -398,18 +429,44 @@ class Printer:
                 rows.append((line, spintext if index == len(lines) - 1 else "", ""))
         for slot_id in sorted(self._slot_lines):
             slot = self._slot_lines[slot_id]
+            prefix = self._slot_prefix_locked(slot_id, slot)
             lines = slot.text.split("\n")
             for index, line in enumerate(lines):
                 rows.append(
                     (
                         line,
                         slot.spintext if index == len(lines) - 1 else "",
-                        _SLOT_PREFIX,
+                        prefix,
                     )
                 )
         for row in self._block_rows:
             rows.extend((line, "", "") for line in row.split("\n"))
         return rows
+
+    def _active_slot_lines_locked(self) -> dict[int, _SlotLine]:
+        """Return the slot lines that need periodic animation."""
+        return {
+            slot_id: slot
+            for slot_id, slot in self._slot_lines.items()
+            if slot_id != _MAIN_SLOT and not slot.done and not slot.failed
+        }
+
+    def _slot_prefix_locked(self, slot_id: int, slot: _SlotLine) -> str:
+        """Get the fixed-width status prefix for a slot line."""
+        if slot_id == _MAIN_SLOT:
+            # The main slot line starts at the first column: no glyph room needed.
+            return ""
+        if not (
+            _stream_is_terminal(self._block_stream)
+            and _supports_ansi_escape_sequences()
+        ):
+            # Without in-place redraws there is no animation: keep static padding.
+            return _SLOT_PREFIX
+        if slot.failed:
+            return _SLOT_FAILED_GLYPH + " "
+        if slot.done:
+            return _SLOT_DONE_GLYPH + " "
+        return _SPIN_FRAMES[self._spin_frame % len(_SPIN_FRAMES)] + " "
 
     def _redraw_region_locked(self) -> None:
         """Redraw the ephemeral global row and slot block lines."""
@@ -539,11 +596,30 @@ class Printer:
             self._global_ephemeral = None
             self._region_rows = 0
             self._block_rows = []
-        self._slot_lines[slot] = _SlotLine(
-            text=text,
-            spintext=spintext,
-            width=len(_SLOT_PREFIX) + len(text),
-        )
+        previous = self._slot_lines.get(slot)
+        width = (0 if slot == _MAIN_SLOT else len(_SLOT_PREFIX)) + len(text)
+        if previous is None:
+            self._slot_lines[slot] = _SlotLine(
+                text=text, spintext=spintext, width=width
+            )
+        elif previous.done or previous.failed:
+            # The slot was reused by a different action: restart it as active.
+            previous.text = text
+            previous.spintext = spintext
+            previous.width = width
+            previous.done = False
+            previous.failed = False
+            previous.activated_at = time.time()
+        elif previous.text == text:
+            # Identical update: keep the line (and its running animation timer)
+            # untouched. Callers never pass a spintext for slot messages, so the
+            # stored one belongs to the animation and is not compared here.
+            return
+        else:
+            # Keep the stored spintext and activation time: they belong to the
+            # running animation, not to this message.
+            previous.text = text
+            previous.width = width
         if _stream_is_terminal(message.stream) and _supports_ansi_escape_sequences():
             self._redraw_region_locked()
             self.unfinished_stream = message.stream
@@ -551,9 +627,8 @@ class Printer:
             # The region cannot be redrawn in place: append this slot's update as
             # a permanent line instead of reprinting the whole block (which would
             # duplicate unchanged lines).
-            _safe_print(
-                f"{_SLOT_PREFIX}{text}{spintext}", file=message.stream, flush=True
-            )
+            prefix = "" if slot == _MAIN_SLOT else _SLOT_PREFIX
+            _safe_print(f"{prefix}{text}{spintext}", file=message.stream, flush=True)
             self.unfinished_stream = None
 
     def _write_line_terminal_locked(
@@ -644,7 +719,7 @@ class Printer:
             else:
                 text = message.text
 
-            if message.slot is not None:
+            if message.slot is not None and message.slot >= 0:
                 text = f"<slot {message.slot}> {text}"
 
             _safe_print(
@@ -752,11 +827,21 @@ class Printer:
             write_bar = self._write_bar_captured
 
         if msg.bar_progress is None:
-            # regular message, send it to the spinner and write it
-            self.spinner.supervise(msg)
+            # Slot and block output manages its own region; stop the spinner
+            # so it cannot overwrite or redraw slot lines.
+            if msg.slot is not None or self._slot_lines or self._block_rows:
+                self.spinner.supervise(None)
+            else:
+                # regular message, send it to the spinner and write it
+                self.spinner.supervise(msg)
+            # If this message starts slot animation, wake the spinner so it ticks
+            # at the animation rate now instead of after the supervision threshold.
+            waking = msg.slot is not None and not self.slots_animatable()
             with self._lock:
                 write_line(msg)
                 self.prv_msg = msg
+            if waking and self.slots_animatable():
+                self.spinner.wake()
         else:
             # progress bar, send None to the spinner (as it's not a "spinnable" message)
             # and write it
@@ -779,6 +864,8 @@ class Printer:
 
     def spin(self, message: _MessageInfo, spintext: str) -> None:
         """Write a line message including a spin text, only to a terminal."""
+        if message.slot is not None or self._slot_lines or self._block_rows:
+            return
         if _stream_is_terminal(message.stream):
             self._write_line_terminal(message, spintext=spintext)
 
@@ -841,6 +928,47 @@ class Printer:
         with self._lock:
             if self._block_stream is not None:
                 self._finalize_block_locked()
+
+    def slots_animatable(self) -> bool:
+        """Return whether any slot line needs periodic animation."""
+        with self._lock:
+            return bool(self._active_slot_lines_locked())
+
+    def animate_slots(self) -> None:
+        """Advance the slot animation one frame and redraw the block region."""
+        with self._lock:
+            active = self._active_slot_lines_locked()
+            if not active:
+                return
+            if not (
+                _stream_is_terminal(self._block_stream)
+                and _supports_ansi_escape_sequences()
+            ):
+                return
+            self._spin_frame = (self._spin_frame + 1) % len(_SPIN_FRAMES)
+            now = time.time()
+            for slot_line in active.values():
+                slot_line.spintext = f" ({now - slot_line.activated_at:.1f}s)"
+            self._redraw_region_locked()
+            self.unfinished_stream = self._block_stream
+
+    def slot_done(self, slot: int, ok: bool = True) -> None:  # noqa: FBT001, FBT002
+        """Mark a slot's line as completed or failed, keeping its last text."""
+        if self.stopped:
+            return
+        with self._lock:
+            slot_line = self._slot_lines.get(slot)
+            if slot_line is None:
+                return
+            slot_line.done = ok
+            slot_line.failed = not ok
+            slot_line.spintext = ""
+            if (
+                _stream_is_terminal(self._block_stream)
+                and _supports_ansi_escape_sequences()
+            ):
+                self._redraw_region_locked()
+                self.unfinished_stream = self._block_stream
 
     def stop(self) -> None:
         """Stop the printing infrastructure.

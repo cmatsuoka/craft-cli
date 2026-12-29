@@ -57,21 +57,45 @@ E.g.::
 
 
 Parallel progress slots
-~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~
 
 In a multi-step or parallel operation, a progress message can update one line in a
 pinned block at the bottom of the terminal by passing a slot number. Each distinct slot
 number registers a line. The first message for a slot creates its line, and later
 messages replace that slot's line with the new text. Slots are displayed in numeric
 order regardless of the order in which they first report. A slot's line keeps its last
-message until the block ends when the emitter stops or reports an error; there is no
-separate call to finish an individual slot.
+message until the block ends when the emitter stops or reports an error.
+
+The valid slot numbers are declared at startup: pass ``slots`` (the total number of
+slots, including slot 0) to ``emit.init()``, or call ``emit.set_slots()`` after
+initialization when the count is only known later, for example when it comes from
+command-line arguments parsed after the emitter was initialized. Progress messages for
+unknown or negative slot numbers are ignored on screen but still written to the log
+file.
 
 E.g.::
 
     emit.progress("Pulling sources", slot=0)
     emit.progress("Building dependencies", slot=1)
     emit.progress("Pulling sources: done", slot=0)
+
+On a terminal with ANSI escape support, worker slot lines (1 and up) start with a
+two-character status prefix. While the slot is running, the prefix shows an animated
+braille spinner and the line ends with the elapsed time of the current action, for
+example ``⠋ Building dependencies (12.3s)``. The main slot (0) has no status prefix:
+the orchestrator is known to be always running, so its line starts at the first column,
+with no spinner and no elapsed time.
+
+Call ``emit.slot_done(slot, ok=True)`` when a slot's action finishes: the line keeps
+its last message, but the prefix becomes a check mark (or a cross when ``ok=False``).
+The final glyph remains until the slot is reused, at which point the next
+``progress()`` call makes it active again. Unknown or negative slot numbers are
+ignored. On a terminal without ANSI escape support there is no animation: worker lines
+keep the static two-space prefix, the main line starts at the first column, and no
+status glyphs are shown.
+
+While the slot block is active the busy spinner is stopped so it cannot overwrite
+slot lines, and repeated identical slot updates are ignored.
 
 Messages without a ``slot`` are global. On a terminal with ANSI escape support, an
 ephemeral global progress message occupies the row above the slot block and is
@@ -209,6 +233,7 @@ E.g.::
 
 Tagged output that is shown on screen starts with ``<slot N>``, before any timestamp in
 modes that show timestamps. Output produced without an active slot context is unchanged.
+Unknown or negative slot numbers do not tag the context.
 
 The slot context applies only to the current thread and context. It is not inherited by
 threads or forked worker processes, and it does not tag parallel-worker output that is
