@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, Literal, TextIO, TypeVar, cast
 import platformdirs
 
 from craft_cli import errors
-from craft_cli.printer import Printer
+from craft_cli.printer import _SLOT_LABEL_RE, Printer
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -297,9 +297,25 @@ class _PipeReaderThread(threading.Thread):
             # replace tabs with a set number of spaces so that the printer
             # can correctly count the characters.
             unicode_line = unicode_line.replace("\t", "  ")
-            text = f":: {unicode_line}"
-            if self.slot is not None:
-                text = f"<slot {self.slot}> {text}"
+            # Keep any slot label at the very start of the line, before the
+            # "::" prefix, so line-oriented consumers can rely on it. Add this
+            # reader's own slot label only when the line carries none, and
+            # render labels only in verbose mode and above (spec: brief output
+            # has no "<slot N>" markers).
+            label_match = _SLOT_LABEL_RE.match(unicode_line)
+            if label_match is not None:
+                if self.printer.tag_slot_lines:
+                    label = label_match.group(1) + " "
+                else:
+                    label = ""
+                content = unicode_line[label_match.end() :]
+            else:
+                if self.slot is not None and self.printer.tag_slot_lines:
+                    label = f"<slot {self.slot}> "
+                else:
+                    label = ""
+                content = unicode_line
+            text = f"{label}:: {content}"
             self.printer.show(self.stream, text, **self.printer_flags)
 
     def _flush(self) -> None:
@@ -388,7 +404,7 @@ class _StreamContextManager:
         if text is not None:
             # show the intended text (explicitly asking for a complete line) before
             # passing the output command to the pipe-reading thread
-            if slot is not None:
+            if slot is not None and printer.tag_slot_lines:
                 text = f"<slot {slot}> {text}"
             printer.show(stream, text, **printer_flags)
 
@@ -595,14 +611,31 @@ class Emitter:
         """Return the mode of the emitter."""
         return self._mode
 
+    @staticmethod
+    def _apply_printer_mode_flags(printer: Printer, mode: EmitterMode) -> None:
+        """Propagate the emitter mode to the printer's slot rendering flags."""
+        # Propagate the mode to the printer as booleans: printer.py cannot
+        # import EmitterMode from this module (messages imports printer).
+        # The slot block only renders in brief mode; verbose and above tag
+        # output lines with "<slot N>" instead. Both default to True on the
+        # printer, so direct printer users keep the historical behavior.
+        printer.render_slot_block = mode == EmitterMode.BRIEF
+        printer.tag_slot_lines = mode in (
+            EmitterMode.VERBOSE,
+            EmitterMode.DEBUG,
+            EmitterMode.TRACE,
+        )
+
     @_active_guard()
     def set_mode(self, mode: EmitterMode) -> None:
         """Set the mode of the emitter."""
-        if mode == self._mode:
-            return
-
+        previous_mode = self._mode
         self._mode = mode
         self._log_handler.mode = mode
+        self._apply_printer_mode_flags(self._printer, mode)
+
+        if mode == previous_mode:
+            return
 
         if mode in (EmitterMode.VERBOSE, EmitterMode.DEBUG, EmitterMode.TRACE):
             use_timestamp = mode in (EmitterMode.DEBUG, EmitterMode.TRACE)
@@ -912,6 +945,7 @@ class Emitter:
             self._stopped = False
             self._slots_used = False
             self._printer = self._log_handler.printer = Printer(self._log_filepath)
+            self._apply_printer_mode_flags(self._printer, self._mode)
             self.debug("Emitter: Resuming control of the terminal")
 
     def _stop(self) -> None:

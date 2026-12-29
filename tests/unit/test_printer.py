@@ -2401,12 +2401,16 @@ def test_main_slot_never_gets_a_status_glyph(monkeypatch, log_filepath):
     printer.spinner.stop()
 
     printer.show(stream, "main", ephemeral=True, slot=0, avoid_logging=True)
-    assert not printer.slots_animatable()
+    # The main slot line is animated for its elapsed-time counter, but it
+    # never renders a braille status glyph.
+    assert printer.slots_animatable()
 
     stream.clear()
     printer.animate_slots()
-    assert stream.getvalue() == ""
+    assert re.search(r"main \(\d+\.\d+s\)", stream.getvalue())
+    assert "\u280b" not in stream.getvalue()  # no braille spinner frame
 
+    stream.clear()
     printer.slot_done(0)
     assert stream.getvalue() == "\r\rmain\x1b[K"
 
@@ -2442,3 +2446,109 @@ def test_spinner_wakes_and_ticks_slot_animation(monkeypatch, log_filepath):
         time.sleep(0.01)
     else:
         pytest.fail("slot animation did not start ticking")
+
+
+def test_slot_progress_brief_captured_indents_instead_of_marker(log_filepath):
+    """Brief output labels come from the text; no "<slot N>" markers."""
+    stream = _FakeTerminalStream(is_terminal=False)
+    printer = Printer(log_filepath)
+    printer.render_slot_block = True
+    printer.tag_slot_lines = False
+
+    printer.show(
+        stream, "Slot 01: Pulling a", ephemeral=True, slot=1, avoid_logging=True
+    )
+    printer.show(stream, "Staging a", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(stream, ":: unmarked", ephemeral=False, avoid_logging=True)
+
+    assert stream.getvalue() == "  Slot 01: Pulling a\nStaging a\n:: unmarked\n"
+
+
+def test_embedded_slot_labels_are_stripped_when_tagging_disabled(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    terminal = _FakeTerminalStream()
+    captured = _FakeTerminalStream(is_terminal=False)
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.render_slot_block = True
+    printer.tag_slot_lines = False
+
+    printer.show(
+        terminal, "<slot 1> boom", ephemeral=True, end_line=True, avoid_logging=True
+    )
+    printer.show(captured, "<slot 1> boom", ephemeral=True, avoid_logging=True)
+
+    assert "boom" in terminal.getvalue()
+    assert "<slot 1>" not in terminal.getvalue()
+    assert captured.getvalue() == "boom\n"
+
+
+def test_slot_progress_verbose_terminal_is_permanent_and_tagged(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.render_slot_block = False
+    printer.tag_slot_lines = True
+
+    printer.show(
+        stream, "Slot 01: Pulling a", ephemeral=False, slot=1, avoid_logging=True
+    )
+
+    assert "<slot 1> Slot 01: Pulling a" in stream.getvalue()
+    # no slot block is rendered outside brief mode
+    assert printer._slot_lines == {}
+    assert printer._block_stream is None
+
+
+def test_slot_progress_verbose_captured_is_tagged(log_filepath):
+    stream = _FakeTerminalStream(is_terminal=False)
+    printer = Printer(log_filepath)
+    printer.render_slot_block = False
+    printer.tag_slot_lines = True
+
+    printer.show(
+        stream, "Slot 01: Pulling a", ephemeral=False, slot=1, avoid_logging=True
+    )
+
+    assert stream.getvalue() == "<slot 1> Slot 01: Pulling a\n"
+
+
+def test_slot_messages_skip_the_terminal_prefix(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.set_terminal_prefix("Global")
+    printer.render_slot_block = False
+    printer.tag_slot_lines = True
+
+    printer.show(
+        stream, "Slot 01: Pulling a", ephemeral=False, slot=1, avoid_logging=True
+    )
+
+    value = stream.getvalue()
+    assert "<slot 1> Slot 01: Pulling a" in value
+    assert "Global" not in value
+
+
+def test_labeled_lines_skip_the_terminal_prefix(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.set_terminal_prefix("Global")
+
+    printer.show(stream, "<slot 2> :: out", ephemeral=False, avoid_logging=True)
+
+    value = stream.getvalue()
+    assert "<slot 2> :: out" in value
+    assert "Global" not in value

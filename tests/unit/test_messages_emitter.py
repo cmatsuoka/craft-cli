@@ -1762,3 +1762,77 @@ def test_slot_context_ignores_invalid_slot(get_initiated_emitter):
     with emitter.slot_context(1):
         assert messages._active_slot.get() == 1
     assert messages._active_slot.get() is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "render_slot_block", "tag_slot_lines"),
+    [
+        (EmitterMode.QUIET, False, False),
+        (EmitterMode.BRIEF, True, False),
+        (EmitterMode.VERBOSE, False, True),
+        (EmitterMode.DEBUG, False, True),
+        (EmitterMode.TRACE, False, True),
+    ],
+)
+def test_set_mode_propagates_slot_mode_flags(
+    get_initiated_emitter, mode, render_slot_block, tag_slot_lines
+):
+    emitter = get_initiated_emitter(mode, slots=3)
+
+    assert emitter._printer.render_slot_block is render_slot_block
+    assert emitter._printer.tag_slot_lines is tag_slot_lines
+
+
+@pytest.mark.parametrize(
+    ("mode", "render_slot_block", "tag_slot_lines"),
+    [
+        (EmitterMode.QUIET, False, False),
+        (EmitterMode.BRIEF, True, False),
+        (EmitterMode.VERBOSE, False, True),
+        (EmitterMode.DEBUG, False, True),
+        (EmitterMode.TRACE, False, True),
+    ],
+)
+def test_pause_reapplies_slot_mode_flags(
+    get_initiated_emitter, mode, render_slot_block, tag_slot_lines
+):
+    emitter = get_initiated_emitter(mode, slots=3)
+
+    with emitter.pause():
+        pass
+
+    assert emitter._printer.render_slot_block is render_slot_block
+    assert emitter._printer.tag_slot_lines is tag_slot_lines
+
+
+@pytest.mark.parametrize(
+    ("mode", "render_slot_block", "tag_slot_lines"),
+    [
+        (EmitterMode.QUIET, False, False),
+        (EmitterMode.BRIEF, True, False),
+        (EmitterMode.VERBOSE, False, True),
+        (EmitterMode.DEBUG, False, True),
+        (EmitterMode.TRACE, False, True),
+    ],
+)
+def test_reinit_reapplies_slot_mode_flags(
+    tmp_path, monkeypatch, mode, render_slot_block, tag_slot_lines
+):
+    monkeypatch.setattr(
+        messages, "_get_log_filepath", lambda appname: tmp_path / FAKE_LOG_NAME
+    )
+    monkeypatch.setattr(messages, "TESTMODE", True)
+    emitter = Emitter()
+
+    first_printer = mock.MagicMock()
+    second_printer = mock.MagicMock()
+    with patch(
+        "craft_cli.messages.Printer", side_effect=[first_printer, second_printer]
+    ):
+        emitter.init(mode, "testappname", "greeting")
+        emitter.init(mode, "testappname", "greeting")
+
+    assert emitter._printer is second_printer
+    assert second_printer.render_slot_block is render_slot_block
+    assert second_printer.tag_slot_lines is tag_slot_lines
+    assert emitter._log_handler.mode == mode

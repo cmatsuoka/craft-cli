@@ -448,3 +448,27 @@ def test_streamcm_with_slot_prefixes_initial_text_and_reader(recording_printer):
     (msg,) = recording_printer.written_terminal_lines
     assert msg.text == "<slot 3> initial text"
     assert scm.pipe_reader.slot == 3
+
+
+def test_pipereader_content_slot_label_comes_before_colons(recording_printer):
+    flags = {"use_timestamp": False, "ephemeral": False, "end_line": True}
+    prt = _PipeReaderThread(recording_printer, sys.stderr, flags, slot=5)
+    prt.start()
+    os.write(prt.write_pipe, b"<slot 1> out:a\n")
+    prt.stop()
+
+    (msg,) = recording_printer.written_terminal_lines
+    assert msg.text == "<slot 1> :: out:a"
+
+
+def test_pipereader_omits_slot_labels_when_tagging_disabled(recording_printer):
+    recording_printer.tag_slot_lines = False
+    flags = {"use_timestamp": False, "ephemeral": False, "end_line": True}
+    prt = _PipeReaderThread(recording_printer, sys.stderr, flags, slot=5)
+    prt.start()
+    os.write(prt.write_pipe, b"123\n<slot 1> out:a\n")
+    prt.stop()
+
+    msg1, msg2 = recording_printer.written_terminal_lines
+    assert msg1.text == ":: 123"
+    assert msg2.text == ":: out:a"

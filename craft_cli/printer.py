@@ -346,6 +346,16 @@ class Printer:
         self._global_ephemeral: tuple[str, str, bool] | None = None
         self._region_rows = 0
 
+        # Mode flags propagated by Emitter.set_mode (printer cannot import
+        # EmitterMode from messages: messages imports printer). Both default to
+        # True so direct printer users keep the historical behavior: slot
+        # updates render the animated block, and output lines carry slot labels.
+        # Brief mode sets tag_slot_lines=False (labels come from the caller's
+        # "Slot NN:" text instead); verbose and above set
+        # render_slot_block=False (permanent, tagged lines instead of a block).
+        self.render_slot_block = True
+        self.tag_slot_lines = True
+
         # Current braille frame for the active slot lines.
         self._spin_frame = 0
 
@@ -371,23 +381,35 @@ class Printer:
         """Set the string to be prepended to every message shown to the terminal."""
         self.terminal_prefix = prefix
 
+    def _split_visible_slot_label(self, text: str) -> tuple[str, str]:
+        """Split an embedded slot label, dropping it when tagging is disabled."""
+        slot_label, content = _split_slot_label(text)
+        if not self.tag_slot_lines:
+            return "", content
+        return slot_label, content
+
     def _get_prefixed_message_text(self, message: _MessageInfo) -> str:
         """Get the message's text with the proper terminal prefix, if any."""
         text = message.text
         prefix = message.terminal_prefix
 
         # Don't repeat text: can happen due to the spinner.
-        if prefix and text != prefix:
-            separator = ":: "
+        if not prefix or text == prefix:
+            return text
 
-            # Don't duplicate the separator, which can come from multiple different
-            # sources.
-            if text.startswith(separator):
-                separator = ""
+        # Slot-tagged lines carry their own attribution; keep the slot label at
+        # the very start of the line instead of the global prefix.
+        if message.slot is not None or _SLOT_LABEL_RE.match(text):
+            return text
 
-            text = f"{prefix} {separator}{text}"
+        separator = ":: "
 
-        return text
+        # Don't duplicate the separator, which can come from multiple different
+        # sources.
+        if text.startswith(separator):
+            separator = ""
+
+        return f"{prefix} {separator}{text}"
 
     def _get_line_end(self, spintext: str) -> str:
         """Get the end of line to use when writing a line to the terminal."""
@@ -444,11 +466,15 @@ class Printer:
         return rows
 
     def _active_slot_lines_locked(self) -> dict[int, _SlotLine]:
-        """Return the slot lines that need periodic animation."""
+        """Return the slot lines that need periodic animation.
+
+        The main slot is included so its elapsed-time counter keeps ticking
+        (counter only: its row has no status glyph).
+        """
         return {
             slot_id: slot
             for slot_id, slot in self._slot_lines.items()
-            if slot_id != _MAIN_SLOT and not slot.done and not slot.failed
+            if not slot.done and not slot.failed
         }
 
     def _slot_prefix_locked(self, slot_id: int, slot: _SlotLine) -> str:
@@ -620,6 +646,12 @@ class Printer:
             # running animation, not to this message.
             previous.text = text
             previous.width = width
+            if slot == _MAIN_SLOT:
+                # The main line counts the elapsed time of the current
+                # orchestrator message (serial-output semantics), so restart
+                # the counter whenever the message changes.
+                previous.activated_at = time.time()
+                previous.spintext = ""
         if _stream_is_terminal(message.stream) and _supports_ansi_escape_sequences():
             self._redraw_region_locked()
             self.unfinished_stream = message.stream
@@ -638,7 +670,7 @@ class Printer:
         # prepare the text with (maybe) the timestamp and remove trailing spaces
         text = self._get_prefixed_message_text(message).rstrip()
 
-        slot_label, text = _split_slot_label(text)
+        slot_label, text = self._split_visible_slot_label(text)
         if message.use_timestamp:
             timestamp_str = message.created_at.isoformat(
                 sep=" ", timespec="milliseconds"
@@ -647,9 +679,14 @@ class Printer:
         elif slot_label:
             text = f"{slot_label}{text}".rstrip()
 
-        if message.slot is not None:
+        if message.slot is not None and self.render_slot_block:
             self._update_slot_line_locked(message.slot, message, text, spintext)
             return
+
+        if message.slot is not None and self.tag_slot_lines and not slot_label:
+            # Outside the brief slot block (verbose and above), slot updates
+            # are permanent lines tagged with their slot number.
+            text = f"<slot {message.slot}> {text}"
 
         if (
             self._block_stream is not None
@@ -710,17 +747,27 @@ class Printer:
         """Write a simple line message to a captured output."""
         with self._lock:
             # prepare the text with (maybe) the timestamp
+            slot_label, message_text = self._split_visible_slot_label(message.text)
             if message.use_timestamp:
                 timestamp_str = message.created_at.isoformat(
                     sep=" ", timespec="milliseconds"
                 )
-                slot_label, message_text = _split_slot_label(message.text)
                 text = f"{slot_label}{timestamp_str} {message_text}"
+            elif slot_label:
+                text = f"{slot_label}{message_text}".rstrip()
             else:
-                text = message.text
+                text = message_text
 
             if message.slot is not None and message.slot >= 0:
-                text = f"<slot {message.slot}> {text}"
+                if self.tag_slot_lines:
+                    # Verbose and above: tag the line with its slot number.
+                    text = f"<slot {message.slot}> {text}"
+                elif self.render_slot_block:
+                    # Brief mode without an in-place redraw (redirected output):
+                    # permanent, indented "Slot NN:" lines carry the label, so
+                    # no "<slot N>" marker is added.
+                    prefix = "" if message.slot == _MAIN_SLOT else _SLOT_PREFIX
+                    text = f"{prefix}{text}"
 
             _safe_print(
                 text,
