@@ -97,6 +97,11 @@ status glyphs are shown.
 While the slot block is active the busy spinner is stopped so it cannot overwrite
 slot lines, and repeated identical slot updates are ignored.
 
+Slot text is sanitized before rendering: terminal control sequences (escape codes
+and the like) are removed and line breaks are replaced with spaces, so each update
+stays on its single row of the block. The log file always records the raw text,
+without this sanitization.
+
 Messages without a ``slot`` are global. On a terminal with ANSI escape support, an
 ephemeral global progress message occupies the row above the slot block and is
 overwritten in place by later ephemeral global messages. A permanent global progress

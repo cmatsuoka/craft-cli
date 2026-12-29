@@ -2140,6 +2140,156 @@ def test_slot_progress_truncates_with_reserved_prefix(monkeypatch, log_filepath)
     assert stream.getvalue() == "\r⠋ 123456…\x1b[K"
 
 
+def test_slot_progress_sanitizes_controls_and_keeps_one_row(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 100)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    original = (
+        "build\nnext\rreturn\ttab\x07"
+        "\x1b[31mred\x1b[0m\x1b]0;title\x07"
+        "\x1bPpayload\x1b\\done\x9b2J\u2028end\u202efinal"
+    )
+
+    printer.show(stream, original, ephemeral=True, slot=1)
+    printer.show(stream, "other", ephemeral=True, slot=2, avoid_logging=True)
+    stream.clear()
+    printer.show(stream, "updated", ephemeral=True, slot=2, avoid_logging=True)
+
+    assert stream.getvalue() == (
+        "\r\x1b[1A\r⠋ build next return tabreddone endfinal\x1b[K\n\r⠋ updated\x1b[K"
+    )
+    assert printer._region_rows == 2
+    logged = log_filepath.read_bytes()
+    for line in original.split("\n"):
+        assert line.encode() in logged
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_slot_progress_sanitizes_without_ansi(monkeypatch, log_filepath, terminal):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: False)
+    stream = _FakeTerminalStream(is_terminal=terminal)
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+
+    printer.show(stream, "one\ntwo\x1b[2J\rthree", ephemeral=True, slot=1)
+
+    prefix = "  " if terminal else "<slot 1> "
+    assert stream.getvalue() == f"{prefix}one two three\n"
+
+
+def test_slot_progress_truncates_wide_characters_by_columns(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 10)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+
+    printer.show(stream, "界界界界", ephemeral=True, slot=1, avoid_logging=True)
+    assert stream.getvalue() == "\r⠋ 界界界…\x1b[K"
+    assert printer._region_rows == 1
+
+
+def test_slot_progress_flattens_crlf_to_single_space(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+
+    printer.show(stream, "a\r\nb", ephemeral=True, slot=1, avoid_logging=True)
+
+    assert stream.getvalue() == "\r⠋ a b\x1b[K"
+
+
+def test_slot_progress_keeps_emoji_zwj_sequences(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    family = "\U0001f468\u200d\U0001f469"
+
+    printer.show(stream, family, ephemeral=True, slot=1, avoid_logging=True)
+
+    assert stream.getvalue() == f"\r⠋ {family}\x1b[K"
+
+
+def test_slot_progress_bel_does_not_end_dcs_payload(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+
+    printer.show(
+        stream, "\x1bPa\x07b\x1b\\done", ephemeral=True, slot=1, avoid_logging=True
+    )
+
+    assert stream.getvalue() == "\r⠋ done\x1b[K"
+
+
+def test_slot_progress_combining_marks_not_cut_by_length(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 10)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    # Display width 6 but 12 characters: fits by columns, exceeds by length.
+    text = "a\u064e" * 6
+
+    printer.show(stream, text, ephemeral=True, slot=1, avoid_logging=True)
+
+    assert stream.getvalue() == f"\r⠋ {text}\x1b[K"
+
+
+def test_global_block_message_removes_terminal_controls(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.show(stream, "working", ephemeral=True, slot=1, avoid_logging=True)
+    stream.clear()
+
+    printer.show(stream, "global\x1b[2J\nnext\rline", ephemeral=True)
+
+    assert stream.getvalue() == (
+        "\r\rglobal\x1b[K\n\rnext line\x1b[K\n\r⠋ working\x1b[K"
+    )
+    assert printer._region_rows == 3
+
+
+def test_permanent_global_message_is_sanitized_above_block(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.show(stream, "working", ephemeral=True, slot=1, avoid_logging=True)
+    stream.clear()
+
+    printer.show(stream, "warning\x1b]0;title\x1b\\\nnext\x1b[2J", avoid_logging=True)
+
+    assert stream.getvalue() == "\r\x1b[Jwarning\nnext\n\r⠋ working\x1b[K"
+
+
+def test_wide_global_block_message_does_not_wrap(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 10)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.show(stream, "working", ephemeral=True, slot=1, avoid_logging=True)
+    stream.clear()
+
+    printer.show(stream, "界界界界界", ephemeral=True, avoid_logging=True)
+
+    assert stream.getvalue() == "\r\r界界界界…\x1b[K\n\r⠋ working\x1b[K"
+    assert printer._region_rows == 2
+
+
 def test_slot_progress_captured_output_format(monkeypatch, log_filepath):
     stream = _FakeTerminalStream(is_terminal=False)
     printer = Printer(log_filepath)
@@ -2329,6 +2479,39 @@ def test_slot_animation_advances_frame_and_timer(monkeypatch, log_filepath):
     assert value.startswith("\r\r⠙ working (")
     assert re.search(r"\(\d+\.\d+s\)", value)
     assert value.endswith("s)\x1b[K")
+
+
+def test_slot_output_change_keeps_elapsed_timer(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    monkeypatch.setattr(printermod.time, "time", lambda: 55.0)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+
+    printer.show(stream, "first", ephemeral=True, slot=1, avoid_logging=True)
+    printer._slot_lines[1].activated_at = 10.0
+    printer._slot_lines[1].spintext = " (45.0s)"
+    printer.show(stream, "second", ephemeral=True, slot=1, avoid_logging=True)
+
+    assert printer._slot_lines[1].activated_at == 10.0
+    assert printer._slot_lines[1].spintext == " (45.0s)"
+
+
+def test_reused_slot_restarts_elapsed_timer(monkeypatch, log_filepath):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod.time, "time", lambda: 55.0)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+
+    printer.show(stream, "first", ephemeral=True, slot=1, avoid_logging=True)
+    printer._slot_lines[1].activated_at = 10.0
+    printer.slot_done(1)
+    printer.show(stream, "first", ephemeral=True, slot=1, avoid_logging=True)
+
+    assert printer._slot_lines[1].activated_at == 55.0
+    assert not printer._slot_lines[1].done
 
 
 def test_slot_done_renders_check_mark(monkeypatch, log_filepath):

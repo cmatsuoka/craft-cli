@@ -28,6 +28,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 import weakref
 from collections.abc import Callable
 from contextlib import suppress
@@ -63,6 +64,10 @@ _MAIN_SLOT = 0
 # Braille frames cycled in the reserved prefix while a slot is active (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏).
 _SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+# ZERO WIDTH JOINER: a Cf character that joins emoji sequences and displays
+# with no width, so it must survive sanitization and width calculations.
+_ZWJ = "\u200d"
+
 # Status glyphs shown in the reserved prefix when a slot finishes.
 _SLOT_DONE_GLYPH = "✓"
 _SLOT_FAILED_GLYPH = "✗"
@@ -80,6 +85,81 @@ def _split_slot_label(text: str) -> tuple[str, str]:
     if match is None:
         return "", text
     return match.group(1) + " ", text[match.end() :]
+
+
+def _sanitize_block_text(text: str, *, single_line: bool = False) -> str:  # noqa: PLR0912
+    """Remove terminal controls from block text, optionally flattening newlines."""
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        index += 1
+        if char == "\r" and index < len(text) and text[index] == "\n":
+            # CRLF is one line break, not two separators.
+            index += 1
+            result.append("\n" if not single_line else " ")
+            continue
+        if char == "\x1b" or char in "\x90\x98\x9b\x9d\x9e\x9f":
+            if char == "\x1b":
+                if index == len(text):
+                    break
+                char = text[index]
+                index += 1
+                # Consume the intermediate bytes and final byte of an ESC sequence.
+                if char not in "[P]X^_":
+                    while " " <= char <= "/" and index < len(text):
+                        char = text[index]
+                        index += 1
+                    continue
+            if char in "[\x9b":
+                # CSI parameters and intermediate bytes end at a final byte.
+                while index < len(text):
+                    char = text[index]
+                    index += 1
+                    if "@" <= char <= "~":
+                        break
+            else:
+                # OSC strings end at BEL or ST; DCS, SOS, PM and APC only at ST.
+                bel_terminates = char in "]\x9d"
+                while index < len(text):
+                    char = text[index]
+                    index += 1
+                    if char == "\x9c" or (char == "\x07" and bel_terminates):
+                        break
+                    if char == "\x1b" and index < len(text) and text[index] == "\\":
+                        index += 1
+                        break
+            continue
+        if char in "\r\n\t\v\f\x85\u2028\u2029":
+            result.append("\n" if char == "\n" and not single_line else " ")
+        elif char == _ZWJ or unicodedata.category(char) not in {"Cc", "Cf", "Cs"}:
+            # ZWJ is a Cf character but joins emoji sequences, so keep it.
+            result.append(char)
+    return "".join(result)
+
+
+def _truncate_block_text(text: str, available: int) -> str:
+    """Fit a block row within terminal columns, including wide characters."""
+    widths = [
+        0
+        if unicodedata.combining(char) or char == _ZWJ
+        else 2
+        if unicodedata.east_asian_width(char) in {"W", "F"}
+        else 1
+        for char in text
+    ]
+    if sum(widths) <= available:
+        return text
+    if available <= 0:
+        return ""
+    remaining = available - 1
+    end = 0
+    for width in widths:
+        if width > remaining:
+            break
+        remaining -= width
+        end += 1
+    return text[:end] + "…"
 
 
 def _safe_print(*args: Any, **kwargs: Any) -> None:
@@ -195,13 +275,17 @@ def _format_term_line(
     *,
     ephemeral: bool,
     prefix: str = "",
+    pre_truncated: bool = False,
 ) -> str:
     """Format a line to print to the terminal."""
     # fill with spaces until the very end, on one hand to clear a possible previous message,
     # but also to always have the cursor at the very end
-    text = _truncate_text(
-        text, spintext, ephemeral=ephemeral, prefix_reserved=len(prefix)
-    )
+    # Region rows are already fitted by _truncate_block_text (by display
+    # width); re-truncating by length here would cut combining marks short.
+    if not pre_truncated:
+        text = _truncate_text(
+            text, spintext, ephemeral=ephemeral, prefix_reserved=len(prefix)
+        )
     return previous_line_end + _fill_line(prefix + text + spintext)
 
 
@@ -452,15 +536,7 @@ class Printer:
         for slot_id in sorted(self._slot_lines):
             slot = self._slot_lines[slot_id]
             prefix = self._slot_prefix_locked(slot_id, slot)
-            lines = slot.text.split("\n")
-            for index, line in enumerate(lines):
-                rows.append(
-                    (
-                        line,
-                        slot.spintext if index == len(lines) - 1 else "",
-                        prefix,
-                    )
-                )
+            rows.append((slot.text, slot.spintext, prefix))
         for row in self._block_rows:
             rows.extend((line, "", "") for line in row.split("\n"))
         return rows
@@ -528,8 +604,17 @@ class Printer:
             if index:
                 pieces.append("\n")
             pieces.append("\r")
+            available = _get_terminal_width() - len(prefix) - len(spintext) - 1
+            rendered_text = _truncate_block_text(text, available)
             pieces.append(
-                _format_term_line("", text, spintext, ephemeral=True, prefix=prefix)
+                _format_term_line(
+                    "",
+                    rendered_text,
+                    spintext,
+                    ephemeral=True,
+                    prefix=prefix,
+                    pre_truncated=True,
+                )
             )
         _safe_print("".join(pieces), end="", flush=True, file=stream)
         self._region_rows = len(rows)
@@ -552,7 +637,7 @@ class Printer:
 
             if rows:
                 self._block_stream = target
-                self._block_rows = list(rows)
+                self._block_rows = [_sanitize_block_text(row) for row in rows]
                 self._slot_lines = {}
                 self._redraw_region_locked()
             else:
@@ -642,14 +727,13 @@ class Printer:
             # stored one belongs to the animation and is not compared here.
             return
         else:
-            # Keep the stored spintext and activation time: they belong to the
-            # running animation, not to this message.
+            # Worker output can change while the same action is running: swap
+            # the text in place. Non-main slots keep their running animation
+            # (spintext and timer); the main slot has no animation, so its
+            # elapsed-time counter restarts to time the new output.
             previous.text = text
             previous.width = width
             if slot == _MAIN_SLOT:
-                # The main line counts the elapsed time of the current
-                # orchestrator message (serial-output semantics), so restart
-                # the counter whenever the message changes.
                 previous.activated_at = time.time()
                 previous.spintext = ""
         if _stream_is_terminal(message.stream) and _supports_ansi_escape_sequences():
@@ -680,7 +764,12 @@ class Printer:
             text = f"{slot_label}{text}".rstrip()
 
         if message.slot is not None and self.render_slot_block:
-            self._update_slot_line_locked(message.slot, message, text, spintext)
+            self._update_slot_line_locked(
+                message.slot,
+                message,
+                _sanitize_block_text(text, single_line=True),
+                spintext,
+            )
             return
 
         if message.slot is not None and self.tag_slot_lines and not slot_label:
@@ -693,6 +782,7 @@ class Printer:
             and message.stream is self._block_stream
             and (self._slot_lines or self._block_rows)
         ):
+            text = _sanitize_block_text(text)
             if spintext or (message.ephemeral and not message.end_line):
                 self._global_ephemeral = (text, spintext, message.ephemeral)
                 self._redraw_region_locked()
@@ -757,6 +847,9 @@ class Printer:
                 text = f"{slot_label}{message_text}".rstrip()
             else:
                 text = message_text
+
+            if message.slot is not None and self.render_slot_block:
+                text = _sanitize_block_text(text, single_line=True)
 
             if message.slot is not None and message.slot >= 0:
                 if self.tag_slot_lines:

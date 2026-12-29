@@ -47,6 +47,8 @@ New features:
 - Add a :py:meth:`~craft_cli.messages.Emitter.slot_done` method to mark a
   slot's action as finished: its line shows a check mark, or a cross when
   ``ok=False``, until a new progress message reuses the slot.
+- Sanitize control sequences in slot progress and messages displayed above an
+  active slot block, keeping each slot update on one row.
 
 .. _release-3.5.0:
 
