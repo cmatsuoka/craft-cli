@@ -16,6 +16,7 @@
 
 """Tests that check the whole Printer machinery."""
 
+import os
 import re
 import shutil
 import sys
@@ -1258,6 +1259,30 @@ def test_stop_streams_unfinished_err(capsys, log_filepath):
     assert err == "\n"
 
 
+def _render_test_terminal(data: str) -> str:
+    """Interpret the cursor and erase operations used by the block renderer."""
+    rows: dict[int, str] = {}
+    row, column = 0, 0
+    for piece in re.findall(r"\x1b\[\d*[AKJ]|\r|\n|[^\x1b\r\n]+", data):
+        if piece == "\r":
+            column = 0
+        elif piece == "\n":
+            row += 1
+        elif piece.startswith("\x1b["):
+            operation = piece[-1]
+            if operation == "A":
+                row = max(0, row - int(piece[2:-1] or "1"))
+            else:
+                rows[row] = rows.get(row, "")[:column]
+                if operation == "J":
+                    rows = {key: value for key, value in rows.items() if key <= row}
+        else:
+            current = rows.get(row, "").ljust(column)
+            rows[row] = current[:column] + piece + current[column + len(piece) :]
+            column += len(piece)
+    return "\n".join(rows.values())
+
+
 @pytest.mark.parametrize("ephemeral", [False, True])
 def test_broken_pipe_does_not_raise(log_filepath, monkeypatch, ephemeral):
     """BrokenPipeError should not crash show() or stop()."""
@@ -2064,6 +2089,94 @@ def test_slot_progress_sorts_out_of_order_slots(monkeypatch, log_filepath):
     assert stream.getvalue() == ("\r\rzero\x1b[K\n\r⠋ two\x1b[K")
 
 
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a pseudo-terminal")
+def test_slot_block_keeps_terminal_when_original_fd_is_redirected(
+    monkeypatch, log_filepath
+):
+    """Parent-action fd redirection must not capture slot redraw sequences."""
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 80)
+    master, slave = os.openpty()
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(master, False)
+    os.set_blocking(read_fd, False)
+    try:
+        with os.fdopen(slave, "w", encoding="utf-8") as terminal:
+            printer = Printer(log_filepath)
+            printer.spinner.stop()
+            printer.show(terminal, "main", ephemeral=True, slot=0, avoid_logging=True)
+            printer.show(
+                terminal, "Slot 04:", ephemeral=True, slot=4, avoid_logging=True
+            )
+            saved = os.dup(terminal.fileno())
+            try:
+                os.dup2(write_fd, terminal.fileno())
+                printer.slot_done(4)
+                printer.animate_slots()
+                printer.show(terminal, "global", ephemeral=True, avoid_logging=True)
+                printer.show(terminal, "notice", avoid_logging=True)
+                with pytest.raises(BlockingIOError):
+                    os.read(read_fd, 65536)
+            finally:
+                os.dup2(saved, terminal.fileno())
+                os.close(saved)
+            printer.clear_slot_block()
+            printer.stop()
+            rendered = os.read(master, 65536).decode()
+            assert "✓ Slot 04:" in rendered
+            assert "notice" in rendered
+    finally:
+        os.close(master)
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "openpty") or not hasattr(os, "fork"),
+    reason="requires fork and a pseudo-terminal",
+)
+def test_forked_worker_does_not_redraw_parent_slot_block(monkeypatch, log_filepath):
+    """Worker output must follow its redirected stream, not the parent's terminal."""
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 80)
+    master, slave = os.openpty()
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(master, False)
+    try:
+        with os.fdopen(slave, "w", encoding="utf-8") as terminal:
+            printer = Printer(log_filepath)
+            printer.spinner.stop()
+            printer.show(terminal, "parent main", ephemeral=True, slot=0)
+            printer.show(terminal, "parent slot", ephemeral=True, slot=1)
+            os.read(master, 65536)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.close(read_fd)
+                    os.dup2(write_fd, terminal.fileno())
+                    printer.show(terminal, "worker output", end_line=True)
+                    os._exit(0)
+                except BaseException:  # noqa: BLE001 - prevent child from running pytest
+                    os._exit(1)
+            os.close(write_fd)
+            write_fd = -1
+            _, status = os.waitpid(pid, 0)
+            captured = os.read(read_fd, 65536).decode()
+            assert os.waitstatus_to_exitcode(status) == 0
+            assert "worker output" in captured
+            assert "parent slot" not in captured
+            with pytest.raises(BlockingIOError):
+                os.read(master, 65536)
+            assert len(printer._slot_lines) == 2
+            printer.clear_slot_block()
+            printer.stop()
+    finally:
+        os.close(master)
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+
+
 def test_slot_progress_global_ephemeral_above_block(monkeypatch, log_filepath):
     monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
     monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
@@ -2400,6 +2513,52 @@ def test_clear_slot_block_erases_region_and_allows_following_output(
     stream.clear()
     printer.show(stream, "Packed", end_line=True, avoid_logging=True)
     assert stream.getvalue() == "Packed\x1b[K\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a pseudo-terminal")
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_clear_slot_block_after_output_on_same_terminal_other_stream(
+    monkeypatch, log_filepath, ephemeral
+):
+    """Output via stdout must not displace a block being drawn on stderr."""
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    master, slave = os.openpty()
+    os.set_blocking(master, False)
+    try:
+        with (
+            os.fdopen(slave, "w", encoding="utf-8") as stderr,
+            os.fdopen(os.dup(slave), "w", encoding="utf-8") as stdout,
+        ):
+            printer = Printer(log_filepath)
+            printer.spinner.stop()
+            printer.show(stderr, "Running lifecycle", ephemeral=True, slot=0)
+            printer.show(stderr, "Slot 01: Building", ephemeral=True, slot=1)
+            initial = os.read(master, 65536).decode()
+
+            printer.show(stdout, "linter warning", ephemeral=ephemeral)
+            printer.slot_done(1)
+            printer.clear_slot_block()
+            printer.show(stdout, "Packed", end_line=True)
+            rendered = os.read(master, 65536).decode()
+
+            assert rendered.startswith("\r\x1b[1A")
+            if not ephemeral:
+                assert rendered.startswith("\r\x1b[1A\x1b[Jlinter warning")
+            assert "\x1b[J" in rendered
+            assert rendered.index("linter warning") < rendered.index("Packed")
+
+            visible = _render_test_terminal(initial + rendered)
+            assert "Packed" in visible
+            assert "Running lifecycle" not in visible
+            assert "Slot 01:" not in visible
+            if not ephemeral:
+                assert "linter warning" in visible
+            assert printer._slot_lines == {}
+            assert printer._block_stream is None
+            printer.stop()
+    finally:
+        os.close(master)
 
 
 def test_clear_slot_block_preserves_unfinished_output_on_other_stream(

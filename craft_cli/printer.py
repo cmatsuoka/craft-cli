@@ -424,7 +424,12 @@ class Printer:
         # spin(), which needs this printer lock.
         self._lock = threading.RLock()
 
+        # A forked worker must not use the parent's terminal block or its locks.
+        self._owner_pid = os.getpid()
         self._block_stream: TextIO | None = None
+        # Keep a separate descriptor for block writes: craft-parts can redirect
+        # the original standard descriptors while executing a parent action.
+        self._block_output: TextIO | None = None
         self._block_rows: list[str] = []
         self._slot_lines: dict[int, _SlotLine] = {}
         self._global_ephemeral: tuple[str, str, bool] | None = None
@@ -460,6 +465,23 @@ class Printer:
             if _supports_ansi_escape_sequences() and _stream_is_terminal(sys.stderr):
                 _safe_print(ANSI_HIDE_CURSOR, end="", file=sys.stderr, flush=True)
         weakref.finalize(self, self.stop)
+
+    def _after_fork_if_needed(self) -> None:
+        """Discard inherited block state before a worker uses this printer."""
+        pid = os.getpid()
+        if self._owner_pid == pid:
+            return
+        self._owner_pid = pid
+        self._lock = threading.RLock()
+        _stream_is_terminal.cache_clear()
+        self._release_block_stream_locked()
+        self._block_rows = []
+        self._slot_lines = {}
+        self._global_ephemeral = None
+        self._region_rows = 0
+        self.unfinished_stream = None
+        self.prv_msg = None
+        self.spinner = _Spinner(self)
 
     def set_terminal_prefix(self, prefix: str) -> None:
         """Set the string to be prepended to every message shown to the terminal."""
@@ -522,8 +544,53 @@ class Printer:
             move = "\r"
             if self._region_rows > 1:
                 move += f"\x1b[{self._region_rows - 1}A"
-            _safe_print(move + "\x1b[J", end="", flush=True, file=stream)
+            _safe_print(
+                move + "\x1b[J", end="", flush=True, file=self._block_output or stream
+            )
         self._region_rows = 0
+
+    def _set_block_stream_locked(self, stream: TextIO | None) -> None:
+        """Keep block writes on the original terminal during fd redirection."""
+        self._block_stream = stream
+        self._block_output = None
+        if (
+            stream is not None
+            and _stream_is_terminal(stream)
+            and _supports_ansi_escape_sequences()
+        ):
+            try:
+                fd = os.dup(stream.fileno())
+            except (AttributeError, OSError, ValueError):
+                return
+            try:
+                self._block_output = os.fdopen(
+                    fd,
+                    "w",
+                    encoding=getattr(stream, "encoding", None) or "utf-8",
+                    errors=getattr(stream, "errors", None) or "replace",
+                )
+            except BaseException:
+                os.close(fd)
+                raise
+
+    def _release_block_stream_locked(self) -> None:
+        """Close the block's private descriptor without closing its caller's stream."""
+        if self._block_output is not None:
+            self._block_output.close()
+            self._block_output = None
+        self._block_stream = None
+
+    def _shares_block_terminal_locked(self, stream: TextIO | None) -> bool:
+        """Check whether a stream writes to the terminal containing the block."""
+        if stream is self._block_stream:
+            return stream is not None
+        block_output = self._block_output
+        if stream is None or block_output is None or not _stream_is_terminal(stream):
+            return False
+        try:
+            return os.ttyname(stream.fileno()) == os.ttyname(block_output.fileno())
+        except (AttributeError, OSError, ValueError):
+            return False
 
     def _build_region_rows_locked(self) -> list[tuple[str, str, str]]:
         """Build the lines to render for the global row and slot block."""
@@ -616,7 +683,9 @@ class Printer:
                     pre_truncated=True,
                 )
             )
-        _safe_print("".join(pieces), end="", flush=True, file=stream)
+        _safe_print(
+            "".join(pieces), end="", flush=True, file=self._block_output or stream
+        )
         self._region_rows = len(rows)
 
     def _redraw_block(self, rows: list[str], *, stream: TextIO | None = None) -> None:
@@ -630,13 +699,14 @@ class Printer:
                 self._block_rows = []
                 self._slot_lines = {}
                 self._global_ephemeral = None
-                self._block_stream = None
+                self._release_block_stream_locked()
                 self._region_rows = 0
                 self.unfinished_stream = None
                 self.prv_msg = None
 
             if rows:
-                self._block_stream = target
+                if self._block_stream is None:
+                    self._set_block_stream_locked(target)
                 self._block_rows = [_sanitize_block_text(row) for row in rows]
                 self._slot_lines = {}
                 self._redraw_region_locked()
@@ -645,7 +715,7 @@ class Printer:
                 self._block_rows = []
                 self._slot_lines = {}
                 self._global_ephemeral = None
-                self._block_stream = None
+                self._release_block_stream_locked()
                 self._region_rows = 0
                 self.unfinished_stream = None
                 self.prv_msg = None
@@ -666,8 +736,8 @@ class Printer:
             and self._region_rows > 0
             and not getattr(self._block_stream, "closed", False)
         ):
-            _safe_print(flush=True, file=self._block_stream)
-        self._block_stream = None
+            _safe_print(flush=True, file=self._block_output or self._block_stream)
+        self._release_block_stream_locked()
         self._block_rows = []
         self._slot_lines = {}
         self._global_ephemeral = None
@@ -684,7 +754,7 @@ class Printer:
             self._block_rows = []
             self._slot_lines = {}
             self._global_ephemeral = None
-            self._block_stream = None
+            self._release_block_stream_locked()
             self._region_rows = 0
             self.unfinished_stream = None
             self.prv_msg = None
@@ -703,7 +773,7 @@ class Printer:
                 and self.prv_msg.stream is not message.stream
             ):
                 _safe_print("\r", end="", flush=True, file=self.prv_msg.stream)
-            self._block_stream = message.stream
+            self._set_block_stream_locked(message.stream)
             self._global_ephemeral = None
             self._region_rows = 0
             self._block_rows = []
@@ -779,20 +849,22 @@ class Printer:
 
         if (
             self._block_stream is not None
-            and message.stream is self._block_stream
+            and self._shares_block_terminal_locked(message.stream)
             and (self._slot_lines or self._block_rows)
         ):
             text = _sanitize_block_text(text)
             if spintext or (message.ephemeral and not message.end_line):
                 self._global_ephemeral = (text, spintext, message.ephemeral)
                 self._redraw_region_locked()
-                self.unfinished_stream = message.stream
+                self.unfinished_stream = self._block_stream
                 return
 
             self._erase_region_locked()
             self._global_ephemeral = None
             for line_text in text.split("\n"):
-                _safe_print(line_text, file=message.stream, flush=True)
+                _safe_print(
+                    line_text, file=self._block_output or message.stream, flush=True
+                )
             self._redraw_region_locked()
             self.unfinished_stream = None
             return
@@ -1004,6 +1076,7 @@ class Printer:
 
     def spin(self, message: _MessageInfo, spintext: str) -> None:
         """Write a line message including a spin text, only to a terminal."""
+        self._after_fork_if_needed()
         if message.slot is not None or self._slot_lines or self._block_rows:
             return
         if _stream_is_terminal(message.stream):
@@ -1021,6 +1094,7 @@ class Printer:
         slot: int | None = None,
     ) -> None:
         """Show a text to the given stream if not stopped."""
+        self._after_fork_if_needed()
         if self.stopped:
             return
 
@@ -1050,6 +1124,7 @@ class Printer:
         units: str | None = None,
     ) -> None:
         """Show a progress bar to the given stream."""
+        self._after_fork_if_needed()
         text = self._apply_secrets(text)
 
         msg = _MessageInfo(
@@ -1065,33 +1140,40 @@ class Printer:
 
     def finalize_block(self) -> None:
         """Finish the current slot block, leaving the cursor below it."""
+        self._after_fork_if_needed()
         with self._lock:
             if self._block_stream is not None:
                 self._finalize_block_locked()
 
     def clear_slot_block(self) -> None:
         """Erase the active slot block and leave the cursor at its first row."""
+        self._after_fork_if_needed()
         with self._lock:
             block_stream = self._block_stream
             if block_stream is None:
                 return
+            previous_on_block = self.prv_msg is not None and (
+                self._shares_block_terminal_locked(self.prv_msg.stream)
+            )
             self._erase_region_locked()
-            self._block_stream = None
+            self._release_block_stream_locked()
             self._block_rows = []
             self._slot_lines = {}
             self._global_ephemeral = None
             if self.unfinished_stream is block_stream:
                 self.unfinished_stream = None
-            if self.prv_msg is not None and self.prv_msg.stream is block_stream:
+            if previous_on_block:
                 self.prv_msg = None
 
     def slots_animatable(self) -> bool:
         """Return whether any slot line needs periodic animation."""
+        self._after_fork_if_needed()
         with self._lock:
             return bool(self._active_slot_lines_locked())
 
     def animate_slots(self) -> None:
         """Advance the slot animation one frame and redraw the block region."""
+        self._after_fork_if_needed()
         with self._lock:
             active = self._active_slot_lines_locked()
             if not active:
@@ -1110,6 +1192,7 @@ class Printer:
 
     def slot_done(self, slot: int, ok: bool = True) -> None:  # noqa: FBT001, FBT002
         """Mark a slot's line as completed or failed, keeping its last text."""
+        self._after_fork_if_needed()
         if self.stopped:
             return
         with self._lock:
@@ -1135,6 +1218,7 @@ class Printer:
         - add a new line to the screen (if needed)
         - close the log file
         """
+        self._after_fork_if_needed()
         if self.stopped:
             # Safe no-op
             return
@@ -1168,6 +1252,7 @@ class Printer:
 
     def reset_terminal_style(self, stream: TextIO | None) -> None:
         """Reset ANSI terminal style on the given stream, serialized with writes."""
+        self._after_fork_if_needed()
         with self._lock:
             reset_terminal_style(stream)
 

@@ -51,6 +51,11 @@ New features:
   active slot block, keeping each slot update on one row.
 - Add :py:meth:`~craft_cli.messages.Emitter.clear_slot_block` to remove a
   completed slot block before continuing with other output.
+- Keep slot block redraws on the terminal while parent actions temporarily
+  redirect standard output and error, while allowing forked worker output to
+  follow its redirected stream.
+- Keep output from separate streams sharing a terminal above the slot block,
+  so the block can be erased before later messages are displayed.
 
 .. _release-3.5.0:
 
