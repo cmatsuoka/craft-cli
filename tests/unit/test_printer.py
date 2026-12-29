@@ -2379,6 +2379,52 @@ def test_finalize_block_moves_below_slots_and_allows_error_line(
     assert stream.getvalue() == "error line\x1b[K\n"
 
 
+def test_clear_slot_block_erases_region_and_allows_following_output(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.show(stream, "Packing", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(stream, "Building", ephemeral=True, slot=1, avoid_logging=True)
+    printer.slot_done(1)
+    assert "✓ Building" in stream.getvalue()
+    stream.clear()
+
+    printer.clear_slot_block()
+    assert stream.getvalue() == "\r\x1b[1A\x1b[J"
+    assert printer._slot_lines == {}
+    assert printer._block_stream is None
+    stream.clear()
+    printer.show(stream, "Packed", end_line=True, avoid_logging=True)
+    assert stream.getvalue() == "Packed\x1b[K\n"
+
+
+def test_clear_slot_block_preserves_unfinished_output_on_other_stream(
+    monkeypatch, log_filepath
+):
+    monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
+    monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)
+    block_stream = _FakeTerminalStream()
+    other_stream = _FakeTerminalStream()
+    printer = Printer(log_filepath)
+    printer.spinner.stop()
+    printer.show(block_stream, "Packing", ephemeral=True, slot=0, avoid_logging=True)
+    printer.show(other_stream, "output", ephemeral=True, avoid_logging=True)
+    assert printer.unfinished_stream is other_stream
+
+    printer.clear_slot_block()
+
+    assert printer.unfinished_stream is other_stream
+    assert printer.prv_msg is not None
+    assert printer.prv_msg.stream is other_stream
+    other_stream.clear()
+    printer.show(other_stream, "next", end_line=True, avoid_logging=True)
+    assert other_stream.getvalue() == "\rnext\x1b[K\n"
+
+
 def test_stop_finalizes_slot_block(monkeypatch, log_filepath):
     monkeypatch.setattr(printermod, "_supports_ansi_escape_sequences", lambda: True)
     monkeypatch.setattr(printermod, "_get_terminal_width", lambda: 40)

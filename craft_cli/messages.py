@@ -859,6 +859,13 @@ class Emitter:
         self._printer.slot_done(slot, ok=ok)
 
     @_active_guard()
+    def clear_slot_block(self) -> None:
+        """Remove the current slot block from the terminal."""
+        if self._slots_used:
+            self._printer.clear_slot_block()
+            self._slots_used = False
+
+    @_active_guard()
     def progress_bar(
         self,
         text: str,

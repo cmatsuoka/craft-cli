@@ -1666,6 +1666,20 @@ def test_slot_done_passes_to_printer(get_initiated_emitter):
     ]
 
 
+def test_clear_slot_block_only_clears_an_active_block(get_initiated_emitter):
+    emitter = get_initiated_emitter(EmitterMode.BRIEF)
+    emitter.clear_slot_block()
+    assert emitter.printer_calls == []
+    emitter.progress("working", slot=1)
+    emitter.printer_calls.clear()
+
+    emitter.clear_slot_block()
+    emitter.clear_slot_block()
+
+    assert emitter.printer_calls == [call().clear_slot_block()]
+    assert not emitter._slots_used
+
+
 def test_slot_done_ignores_invalid_slots(get_initiated_emitter):
     emitter = get_initiated_emitter(EmitterMode.BRIEF, slots=3)
 

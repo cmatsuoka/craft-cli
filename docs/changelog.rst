@@ -49,6 +49,8 @@ New features:
   ``ok=False``, until a new progress message reuses the slot.
 - Sanitize control sequences in slot progress and messages displayed above an
   active slot block, keeping each slot update on one row.
+- Add :py:meth:`~craft_cli.messages.Emitter.clear_slot_block` to remove a
+  completed slot block before continuing with other output.
 
 .. _release-3.5.0:
 

@@ -92,7 +92,9 @@ The final glyph remains until the slot is reused, at which point the next
 ``progress()`` call makes it active again. Unknown or negative slot numbers are
 ignored. On a terminal without ANSI escape support there is no animation: worker lines
 keep the static two-space prefix, the main line starts at the first column, and no
-status glyphs are shown.
+status glyphs are shown. Call ``emit.clear_slot_block()`` to erase the slot block
+entirely and leave the cursor at its first row, for example to continue with other
+output.
 
 While the slot block is active the busy spinner is stopped so it cannot overwrite
 slot lines, and repeated identical slot updates are ignored.

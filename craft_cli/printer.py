@@ -1069,6 +1069,22 @@ class Printer:
             if self._block_stream is not None:
                 self._finalize_block_locked()
 
+    def clear_slot_block(self) -> None:
+        """Erase the active slot block and leave the cursor at its first row."""
+        with self._lock:
+            block_stream = self._block_stream
+            if block_stream is None:
+                return
+            self._erase_region_locked()
+            self._block_stream = None
+            self._block_rows = []
+            self._slot_lines = {}
+            self._global_ephemeral = None
+            if self.unfinished_stream is block_stream:
+                self.unfinished_stream = None
+            if self.prv_msg is not None and self.prv_msg.stream is block_stream:
+                self.prv_msg = None
+
     def slots_animatable(self) -> bool:
         """Return whether any slot line needs periodic animation."""
         with self._lock:
